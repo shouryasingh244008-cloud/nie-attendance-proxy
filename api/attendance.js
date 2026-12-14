@@ -1,4 +1,4 @@
-// api/attendance.js — Vercel Serverless Function for parents.nie.ac.in (Exact Contineo 2FA + All Subjects)
+// api/attendance.js — Vercel Serverless Function for parents.nie.ac.in (Dynamic 2FA for All Students)
 
 function encodeContineoDOB(yyyy, mm, dd) {
   const dobStr = `${yyyy}-${String(mm).padStart(2, '0')}-${String(dd).padStart(2, '0')}`;
@@ -64,9 +64,7 @@ function parseSubjectsFromDashboard(dashHtml) {
 
 function isTwoFactorPage(html) {
   if (!html) return false;
-  return (
-    /Select Verification Type|Enter Last 4 Digits|combineDigits|id-type-select/i.test(html)
-  );
+  return /Select Verification Type|Enter Last 4 Digits|combineDigits|id-type-select/i.test(html);
 }
 
 function parseContineo2FAForm(html) {
@@ -84,8 +82,8 @@ function parseContineo2FAForm(html) {
     }
   }
 
-  // Extract all <input type="hidden" name="..." value="..."> pairs from the 2FA form
-  const formMatch = html.match(/<form[^>]*id=["']login-form["'][^>]*>([\s\S]*?)<\/form>/i) ||
+  const formMatch =
+    html.match(/<form[^>]*id=["']login-form["'][^>]*>([\s\S]*?)<\/form>/i) ||
     html.match(/<form[^>]*>([\s\S]*?)<\/form>/i);
   const formBody = formMatch ? formMatch[1] : html;
 
@@ -165,7 +163,7 @@ export default async function handler(req, res) {
     let activeCookie = incomingCookie || '';
     let dashHtml = '';
 
-    // STEP 2: Submit Contineo's exact 2FA form (<select name="idType"> + <input type="hidden" name="enteredid">)
+    // STEP 2: Submit the student's own 4-digit mobile suffix (<select name="idType"> + <input type="hidden" name="enteredid">)
     if (last4Digits && activeCookie) {
       const digits = String(last4Digits).trim();
       const verifyPayload = new URLSearchParams();
@@ -224,7 +222,7 @@ export default async function handler(req, res) {
         dashHtml = await verifyRes.text();
       }
     } else {
-      // STEP 1: Initial USN + Encoded DOB login
+      // STEP 1: Initial USN + Encoded DOB login ONLY (no hardcoded idType or enteredid)
       const initRes = await fetch(PORTAL_URL, { headers: browserHeaders });
       const setCookieHeader = initRes.headers.get('set-cookie') || '';
       const sessionCookie = setCookieHeader
@@ -238,8 +236,6 @@ export default async function handler(req, res) {
       const encodedPasswd = passwd || encodeContineoDOB(yyyy, mm, dd);
 
       const formData = new URLSearchParams();
-      formData.append('idType', '1');
-      formData.append('enteredid', '1987');
       formData.append('remember', 'No');
       formData.append('option', 'com_user');
       formData.append('task', 'login');
@@ -247,7 +243,6 @@ export default async function handler(req, res) {
       formData.append('passwd', encodedPasswd);
       formData.append('return', '');
       formData.append('token', '');
-      formData.append('action', 'result_form');
       if (tokenMatch) formData.append(tokenMatch[1], '1');
 
       const loginRes = await fetch(PORTAL_URL, {
@@ -333,5 +328,4 @@ export default async function handler(req, res) {
     return res.status(500).json({ ok: false, error: err.message });
   }
 }
-
 
