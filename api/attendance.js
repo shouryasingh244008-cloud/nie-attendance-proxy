@@ -1,6 +1,5 @@
-// api/attendance.js — Vercel Serverless Function for parents.nie.ac.in
+// api/attendance.js — Vercel Serverless Function for parents.nie.ac.in (All 10 Subjects)
 
-// Contineo's client-side DOB obfuscator used by parents.nie.ac.in
 function encodeContineoDOB(yyyy, mm, dd) {
   const dobStr = `${yyyy}-${String(mm).padStart(2, '0')}-${String(dd).padStart(2, '0')}`;
   const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
@@ -16,15 +15,11 @@ function encodeContineoDOB(yyyy, mm, dd) {
 }
 
 export default async function handler(req, res) {
-  // Enable CORS so your React app can call this endpoint
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS');
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
 
-  if (req.method === 'OPTIONS') {
-    return res.status(200).end();
-  }
-
+  if (req.method === 'OPTIONS') return res.status(200).end();
   if (req.method !== 'POST') {
     return res.status(405).json({ ok: false, error: 'Method not allowed. Use POST.' });
   }
@@ -45,7 +40,7 @@ export default async function handler(req, res) {
       Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
     };
 
-    // Step 1: Fetch login page to get initial session cookie & 32-char CSRF token
+    // 1. Fetch login page for session cookie & 32-char CSRF token
     const initRes = await fetch(PORTAL_URL, { headers: browserHeaders });
     const setCookieHeader = initRes.headers.get('set-cookie') || '';
     const sessionCookie = setCookieHeader
@@ -58,7 +53,7 @@ export default async function handler(req, res) {
     const tokenMatch = initHtml.match(/name="([a-f0-9]{32})"\s+value="1"/);
     const encodedPasswd = passwd || encodeContineoDOB(yyyy, mm, dd);
 
-    // Step 2: Build exact Contineo payload for parents.nie.ac.in
+    // 2. Submit Contineo login payload
     const formData = new URLSearchParams();
     formData.append('idType', '1');
     formData.append('enteredid', '1987');
@@ -70,11 +65,8 @@ export default async function handler(req, res) {
     formData.append('return', '');
     formData.append('token', '');
     formData.append('action', 'result_form');
-    if (tokenMatch) {
-      formData.append(tokenMatch[1], '1');
-    }
+    if (tokenMatch) formData.append(tokenMatch[1], '1');
 
-    // Step 3: Submit login & follow redirects (303 -> com_studentdashboard -> ?ksign=...)
     const loginRes = await fetch(PORTAL_URL, {
       method: 'POST',
       headers: {
@@ -114,37 +106,62 @@ export default async function handler(req, res) {
     });
     const dashHtml = await dashRes.text();
 
-    // Step 4: Parse NIE Course Codes & Attendance Badges from "Course registration - CIE and attendance status"
-    const subjects = [];
-    const rowRegex = /<tr[^>]*>[\s\S]*?<td[^>]*>\s*([0-9A-Z]{6,10})\s*<\/td>[\s\S]*?<\/tr>/gi;
-    let rowMatch;
-    while ((rowMatch = rowRegex.exec(dashHtml)) !== null) {
-      const rowHtml = rowMatch[0];
-      const code = rowMatch[1].trim();
-      const ratioMatch = rowHtml.match(/(\d+)\s*\/\s*(\d+)/);
-      const pctMatch = rowHtml.match(/(\d+(?:\.\d+)?)\s*%/);
-
-      if (ratioMatch) {
-        const attended = parseInt(ratioMatch[1], 10);
-        const conducted = parseInt(ratioMatch[2], 10);
-        subjects.push({
-          code,
-          attended,
-          conducted,
-          percentage: conducted > 0 ? Number(((attended / conducted) * 100).toFixed(1)) : 100,
-        });
-      } else if (pctMatch) {
-        subjects.push({
-          code,
-          percentage: parseFloat(pctMatch[1]),
-        });
+    // 3. Extract Course Code -> Full Subject Name from the Course Registration Table
+    const courseNames = {};
+    const courseRowRegex =
+      /<tr>\s*<td[^>]*>\s*([0-9A-Z]{6,12})\s*<\/td>\s*<td[^>]*>([\s\S]*?)<\/td>/gi;
+    let cMatch;
+    while ((cMatch = courseRowRegex.exec(dashHtml)) !== null) {
+      const code = cMatch[1].trim();
+      const rawName = cMatch[2].replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+      if (rawName && !/^(LESSON|ATTENDANCE|CIE)$/i.test(rawName)) {
+        courseNames[code] = rawName;
       }
     }
+
+    // 4. Extract Attendance Percentages for all courses from the Attendance bb.generate chart
+    const attendanceMap = {};
+    const bbBlocks = [...dashHtml.matchAll(/bb\.generate\s*\(\s*\{([\s\S]*?)\}\s*\)\s*;/gi)];
+    for (const block of bbBlocks) {
+      const scriptBody = block[1];
+      // Look for columns: [ ["1BESC104D", 92], ["1BENGL106", 88], ... ]
+      const colEntryRegex = /\[\s*["']([0-9A-Z]{6,12})["']\s*,\s*(\d+(?:\.\d+)?)\s*\]/g;
+      const entries = [...scriptBody.matchAll(colEntryRegex)];
+      // The attendance gauge chart has values 0..100 (or type: "gauge")
+      if (entries.length > 0 && (/gauge/i.test(scriptBody) || bbBlocks.indexOf(block) === 1)) {
+        for (const e of entries) {
+          attendanceMap[e[1]] = parseFloat(e[2]);
+        }
+      }
+    }
+
+    // Fallback: if gauge block wasn't tagged, scan all bb.generate entries
+    if (Object.keys(attendanceMap).length === 0) {
+      for (const block of bbBlocks) {
+        const colEntryRegex = /\[\s*["']([0-9A-Z]{6,12})["']\s*,\s*(\d+(?:\.\d+)?)\s*\]/g;
+        for (const e of block[1].matchAll(colEntryRegex)) {
+          if (!(e[1] in attendanceMap)) {
+            attendanceMap[e[1]] = parseFloat(e[2]);
+          }
+        }
+      }
+    }
+
+    // 5. Merge Course Names + Attendance Percentages into a clean array
+    const allCodes = Array.from(
+      new Set([...Object.keys(courseNames), ...Object.keys(attendanceMap)])
+    );
+
+    const subjects = allCodes.map((code) => ({
+      code,
+      name: courseNames[code] || code,
+      percentage: attendanceMap[code] ?? null,
+    }));
 
     if (subjects.length === 0) {
       return res.status(401).json({
         ok: false,
-        error: 'Login failed or attendance table not matched.',
+        error: 'Login failed or NIE dashboard structure not matched.',
         debugSnippet: dashHtml.slice(0, 400),
       });
     }
@@ -152,6 +169,7 @@ export default async function handler(req, res) {
     return res.status(200).json({
       ok: true,
       usn: usn.trim().toUpperCase(),
+      totalSubjects: subjects.length,
       subjects,
     });
   } catch (err) {
