@@ -93,66 +93,6 @@ function parseSubjectsFromDashboard(dashHtml) {
   }));
 }
 
-function isTwoFactorPage(html) {
-  if (!html) return false;
-  return /Select Verification Type|Enter Last 4 Digits|combineDigits|id-type-select/i.test(html);
-}
-
-function parseContineo2FAForm(html) {
-  const selectMatch = html.match(/<select[^>]*name=["']([^"']+)["'][^>]*>([\s\S]*?)<\/select>/i);
-  const options = [];
-  if (selectMatch) {
-    const optRegex = /<option[^>]*value=["']([^"']*)["'][^>]*>([\s\S]*?)<\/option>/gi;
-    let m;
-    while ((m = optRegex.exec(selectMatch[2])) !== null) {
-      const val = m[1].trim();
-      const label = m[2].replace(/<[^>]+>/g, '').trim();
-      if (val) {
-        options.push({ value: val, label });
-      }
-    }
-  }
-
-  const formMatch =
-    html.match(/<form[^>]*id=["']login-form["'][^>]*>([\s\S]*?)<\/form>/i) ||
-    html.match(/<form[^>]*>([\s\S]*?)<\/form>/i);
-  const formBody = formMatch ? formMatch[1] : html;
-
-  const hiddenPairs = [];
-  const inputRegex = /<input[^>]*>/gi;
-  let inp;
-  while ((inp = inputRegex.exec(formBody)) !== null) {
-    const tag = inp[0];
-    const typeM = tag.match(/type=["']([^"']+)["']/i);
-    const type = (typeM ? typeM[1] : 'text').toLowerCase();
-    if (type !== 'hidden') continue;
-    const nameM = tag.match(/name=["']([^"']+)["']/i);
-    if (!nameM) continue;
-    const valM = tag.match(/value=["']([^"']*)["']/i);
-    hiddenPairs.push([nameM[1], valM ? valM[1] : '']);
-  }
-
-  return {
-    selectFieldName: selectMatch ? selectMatch[1] : 'idType',
-    options:
-      options.length > 0
-        ? options
-        : [
-            { value: '1', label: 'Father Mobile Last 4 Digits' },
-            { value: '2', label: 'Mother Mobile Last 4 Digits' },
-            { value: '5', label: 'Guardian Mobile Last 4 Digits' },
-          ],
-    hiddenPairs,
-  };
-}
-
-function extractPortalAlert(html) {
-  const alertM = html.match(
-    /(?:Invalid|incorrect|not found|did not match|failed|denied|blocked)[^<.\n]{0,120}/i
-  );
-  return alertM ? alertM[0].replace(/\s+/g, ' ').trim() : null;
-}
-
 export default async function handler(req, res) {
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS');
@@ -164,18 +104,7 @@ export default async function handler(req, res) {
   }
 
   try {
-    const {
-      usn,
-      dd,
-      mm,
-      yyyy,
-      passwd,
-      verifyType,
-      last4Digits,
-      sessionCookie: incomingCookie,
-      hiddenPairs: incomingHiddenPairs,
-      selectFieldName: incomingSelectName,
-    } = req.body || {};
+    const { usn, dd, mm, yyyy, passwd, verifyType, last4Digits } = req.body || {};
 
     if (!usn || (!passwd && (!dd || !mm || !yyyy))) {
       return res.status(400).json({
@@ -191,146 +120,88 @@ export default async function handler(req, res) {
       Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
     };
 
-    let activeCookie = incomingCookie || '';
-    let dashHtml = '';
+    // 1. Fetch fresh Joomla session cookie & CSRF token
+    const initRes = await fetch(PORTAL_URL, { headers: browserHeaders });
+    const sessionCookie = extractCookies(initRes);
+    const initHtml = await initRes.text();
 
-    // STEP 2: Submit the student's own 4-digit mobile suffix (<select name="idType"> + <input type="hidden" name="enteredid">)
-    if (last4Digits && activeCookie) {
-      const digits = String(last4Digits).trim();
-      const verifyPayload = new URLSearchParams();
-      verifyPayload.append(incomingSelectName || 'idType', String(verifyType || '1'));
+    const tokenMatch = initHtml.match(/name="([a-f0-9]{32})"\s+value="1"/);
+    const encodedPasswd = passwd || encodeContineoDOB(yyyy, mm, dd);
 
-      let hasEnteredId = false;
-      if (Array.isArray(incomingHiddenPairs) && incomingHiddenPairs.length > 0) {
-        for (const [k, v] of incomingHiddenPairs) {
-          if (k === 'enteredid') {
-            verifyPayload.append('enteredid', digits);
-            hasEnteredId = true;
-          } else {
-            verifyPayload.append(k, String(v));
-          }
-        }
-      }
-      if (!hasEnteredId) {
-        verifyPayload.append('enteredid', digits);
-      }
+    // 2. Submit USN + Encoded DOB + Student's own 4-digit mobile suffix in ONE clean POST
+    const formData = new URLSearchParams();
+    formData.append('remember', 'No');
+    formData.append('option', 'com_user');
+    formData.append('task', 'login');
+    formData.append('username', usn.trim().toUpperCase());
+    formData.append('passwd', encodedPasswd);
+    formData.append('return', '');
+    formData.append('token', '');
+    if (tokenMatch) formData.append(tokenMatch[1], '1');
 
-      const verifyRes = await fetch(PORTAL_URL, {
-        method: 'POST',
-        headers: {
-          ...browserHeaders,
-          'Content-Type': 'application/x-www-form-urlencoded',
-          Cookie: activeCookie,
-          Referer: PORTAL_URL,
-          Origin: 'https://parents.nie.ac.in',
-        },
-        body: verifyPayload.toString(),
-        redirect: 'manual',
-      });
-
-      activeCookie = mergeCookies(activeCookie, extractCookies(verifyRes));
-
-      let nextUrl = verifyRes.headers.get('location');
-      if (nextUrl) {
-        if (!nextUrl.startsWith('http')) {
-          nextUrl = `https://parents.nie.ac.in/${nextUrl.replace(/^\//, '')}`;
-        }
-        const followRes = await fetch(nextUrl, {
-          headers: {
-            ...browserHeaders,
-            Cookie: activeCookie,
-            Referer: PORTAL_URL,
-          },
-          redirect: 'follow',
-        });
-        dashHtml = await followRes.text();
-      } else {
-        dashHtml = await verifyRes.text();
-      }
-    } else {
-      // STEP 1: Initial USN + Encoded DOB login ONLY
-      const initRes = await fetch(PORTAL_URL, { headers: browserHeaders });
-      const sessionCookie = extractCookies(initRes);
-      const initHtml = await initRes.text();
-
-      const tokenMatch = initHtml.match(/name="([a-f0-9]{32})"\s+value="1"/);
-      const encodedPasswd = passwd || encodeContineoDOB(yyyy, mm, dd);
-
-      const formData = new URLSearchParams();
-      formData.append('remember', 'No');
-      formData.append('option', 'com_user');
-      formData.append('task', 'login');
-      formData.append('username', usn.trim().toUpperCase());
-      formData.append('passwd', encodedPasswd);
-      formData.append('return', '');
-      formData.append('token', '');
-      if (tokenMatch) formData.append(tokenMatch[1], '1');
-
-      const loginRes = await fetch(PORTAL_URL, {
-        method: 'POST',
-        headers: {
-          ...browserHeaders,
-          'Content-Type': 'application/x-www-form-urlencoded',
-          Cookie: sessionCookie,
-          Referer: PORTAL_URL,
-          Origin: 'https://parents.nie.ac.in',
-        },
-        body: formData.toString(),
-        redirect: 'manual',
-      });
-
-      activeCookie = mergeCookies(sessionCookie, extractCookies(loginRes));
-
-      const loginBody = await loginRes.text();
-      if (isTwoFactorPage(loginBody)) {
-        const formMeta = parseContineo2FAForm(loginBody);
-        return res.status(200).json({
-          ok: false,
-          requires2FA: true,
-          sessionCookie: activeCookie,
-          ...formMeta,
-        });
-      }
-
-      let nextUrl = loginRes.headers.get('location');
-      if (nextUrl && !nextUrl.startsWith('http')) {
-        nextUrl = `https://parents.nie.ac.in/${nextUrl.replace(/^\//, '')}`;
-      }
-
-      const dashUrl =
-        nextUrl ||
-        'https://parents.nie.ac.in/index.php?option=com_studentdashboard&controller=studentdashboard&task=dashboard';
-
-      const dashRes = await fetch(dashUrl, {
-        headers: {
-          ...browserHeaders,
-          Cookie: activeCookie,
-          Referer: PORTAL_URL,
-        },
-        redirect: 'follow',
-      });
-      dashHtml = await dashRes.text();
+    if (last4Digits && String(last4Digits).trim().length === 4) {
+      formData.append('idType', String(verifyType || '1'));
+      formData.append('enteredid', String(last4Digits).trim());
     }
 
-    if (isTwoFactorPage(dashHtml)) {
-      const formMeta = parseContineo2FAForm(dashHtml);
+    const loginRes = await fetch(PORTAL_URL, {
+      method: 'POST',
+      headers: {
+        ...browserHeaders,
+        'Content-Type': 'application/x-www-form-urlencoded',
+        Cookie: sessionCookie,
+        Referer: PORTAL_URL,
+        Origin: 'https://parents.nie.ac.in',
+      },
+      body: formData.toString(),
+      redirect: 'manual',
+    });
+
+    const authCookie = mergeCookies(sessionCookie, extractCookies(loginRes));
+
+    // If Contineo still asks for 2FA (e.g., if last4Digits was left blank)
+    const loginBody = await loginRes.text();
+    if (/Select Verification Type|Enter Last 4 Digits|id-type-select/i.test(loginBody)) {
       return res.status(200).json({
         ok: false,
         requires2FA: true,
-        sessionCookie: activeCookie,
-        ...formMeta,
+      });
+    }
+
+    // 3. Follow redirect to Student Dashboard
+    let nextUrl = loginRes.headers.get('location');
+    if (nextUrl && !nextUrl.startsWith('http')) {
+      nextUrl = `https://parents.nie.ac.in/${nextUrl.replace(/^\//, '')}`;
+    }
+
+    const dashUrl =
+      nextUrl ||
+      'https://parents.nie.ac.in/index.php?option=com_studentdashboard&controller=studentdashboard&task=dashboard';
+
+    const dashRes = await fetch(dashUrl, {
+      headers: {
+        ...browserHeaders,
+        Cookie: authCookie,
+        Referer: PORTAL_URL,
+      },
+      redirect: 'follow',
+    });
+    const dashHtml = await dashRes.text();
+
+    if (/Select Verification Type|Enter Last 4 Digits|id-type-select/i.test(dashHtml)) {
+      return res.status(200).json({
+        ok: false,
+        requires2FA: true,
       });
     }
 
     const subjects = parseSubjectsFromDashboard(dashHtml);
 
     if (subjects.length === 0) {
-      const portalAlert = extractPortalAlert(dashHtml);
       return res.status(401).json({
         ok: false,
-        error: portalAlert
-          ? `NIE Portal Message: ${portalAlert}`
-          : 'Login failed: Verify USN, Date of Birth (DD/MM/YYYY), or the 4-digit mobile number.',
+        error:
+          'Login failed: Verify USN, Date of Birth (DD/MM/YYYY), or Father/Mother/Guardian mobile last 4 digits.',
       });
     }
 
@@ -344,4 +215,3 @@ export default async function handler(req, res) {
     return res.status(500).json({ ok: false, error: err.message });
   }
 }
-
