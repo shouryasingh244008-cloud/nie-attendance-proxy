@@ -1,4 +1,4 @@
-// api/attendance.js — Vercel Serverless Function for parents.nie.ac.in (2-Step Verification + All Subjects)
+// api/attendance.js — Vercel Serverless Function for parents.nie.ac.in (Exact Contineo 2FA + All Subjects)
 
 function encodeContineoDOB(yyyy, mm, dd) {
   const dobStr = `${yyyy}-${String(mm).padStart(2, '0')}-${String(dd).padStart(2, '0')}`;
@@ -15,7 +15,6 @@ function encodeContineoDOB(yyyy, mm, dd) {
 }
 
 function parseSubjectsFromDashboard(dashHtml) {
-  // 1. Extract Course Code -> Full Subject Name from Course Registration Table
   const courseNames = {};
   const courseRowRegex =
     /<tr>\s*<td[^>]*>\s*([0-9A-Z]{6,12})\s*<\/td>\s*<td[^>]*>([\s\S]*?)<\/td>/gi;
@@ -28,7 +27,6 @@ function parseSubjectsFromDashboard(dashHtml) {
     }
   }
 
-  // 2. Extract Attendance Percentages from bb.generate chart
   const attendanceMap = {};
   const bbBlocks = [...dashHtml.matchAll(/bb\.generate\s*\(\s*\{([\s\S]*?)\}\s*\)\s*;/gi)];
   for (const block of bbBlocks) {
@@ -64,7 +62,14 @@ function parseSubjectsFromDashboard(dashHtml) {
   }));
 }
 
-function parseVerificationForm(html) {
+function isTwoFactorPage(html) {
+  if (!html) return false;
+  return (
+    /Select Verification Type|Enter Last 4 Digits|combineDigits|id-type-select/i.test(html)
+  );
+}
+
+function parseContineo2FAForm(html) {
   const selectMatch = html.match(/<select[^>]*name=["']([^"']+)["'][^>]*>([\s\S]*?)<\/select>/i);
   const options = [];
   if (selectMatch) {
@@ -73,47 +78,50 @@ function parseVerificationForm(html) {
     while ((m = optRegex.exec(selectMatch[2])) !== null) {
       const val = m[1].trim();
       const label = m[2].replace(/<[^>]+>/g, '').trim();
-      if (val && !/select/i.test(label)) {
+      if (val) {
         options.push({ value: val, label });
       }
     }
   }
 
-  // Extract all hidden inputs & form action from the verification page
-  const formMatch = html.match(/<form[^>]*>([\s\S]*?)<\/form>/i);
+  // Extract all <input type="hidden" name="..." value="..."> pairs from the 2FA form
+  const formMatch = html.match(/<form[^>]*id=["']login-form["'][^>]*>([\s\S]*?)<\/form>/i) ||
+    html.match(/<form[^>]*>([\s\S]*?)<\/form>/i);
   const formBody = formMatch ? formMatch[1] : html;
-  const hiddenInputs = {};
+
+  const hiddenPairs = [];
   const inputRegex = /<input[^>]*>/gi;
-  const textInputNames = [];
   let inp;
   while ((inp = inputRegex.exec(formBody)) !== null) {
     const tag = inp[0];
-    const nameM = tag.match(/name=["']([^"']+)["']/i);
-    const valM = tag.match(/value=["']([^"']*)["']/i);
     const typeM = tag.match(/type=["']([^"']+)["']/i);
-    if (!nameM) continue;
-    const name = nameM[1];
     const type = (typeM ? typeM[1] : 'text').toLowerCase();
-    if (type === 'hidden') {
-      hiddenInputs[name] = valM ? valM[1] : '';
-    } else if (type === 'text' || type === 'tel' || type === 'number' || type === 'password') {
-      textInputNames.push(name);
-    }
+    if (type !== 'hidden') continue;
+    const nameM = tag.match(/name=["']([^"']+)["']/i);
+    if (!nameM) continue;
+    const valM = tag.match(/value=["']([^"']*)["']/i);
+    hiddenPairs.push([nameM[1], valM ? valM[1] : '']);
   }
 
   return {
-    selectFieldName: selectMatch ? selectMatch[1] : 'verify_type',
+    selectFieldName: selectMatch ? selectMatch[1] : 'idType',
     options:
       options.length > 0
         ? options
         : [
-            { value: 'father', label: "Father's Mobile Number" },
-            { value: 'mother', label: "Mother's Mobile Number" },
-            { value: 'student', label: 'Student Mobile Number' },
+            { value: '1', label: 'Father Mobile Last 4 Digits' },
+            { value: '2', label: 'Mother Mobile Last 4 Digits' },
+            { value: '5', label: 'Guardian Mobile Last 4 Digits' },
           ],
-    hiddenInputs,
-    textInputNames,
+    hiddenPairs,
   };
+}
+
+function extractPortalAlert(html) {
+  const alertM = html.match(
+    /(?:Invalid|incorrect|not found|did not match|failed|denied|blocked)[^<.\n]{0,120}/i
+  );
+  return alertM ? alertM[0].replace(/\s+/g, ' ').trim() : null;
 }
 
 export default async function handler(req, res) {
@@ -136,9 +144,8 @@ export default async function handler(req, res) {
       verifyType,
       last4Digits,
       sessionCookie: incomingCookie,
-      hiddenInputs: incomingHidden,
+      hiddenPairs: incomingHiddenPairs,
       selectFieldName: incomingSelectName,
-      textInputNames: incomingTextNames,
     } = req.body || {};
 
     if (!usn || (!passwd && (!dd || !mm || !yyyy))) {
@@ -158,25 +165,25 @@ export default async function handler(req, res) {
     let activeCookie = incomingCookie || '';
     let dashHtml = '';
 
-    // STEP B: If user submitted the 4-digit verification code from Step A
+    // STEP 2: Submit Contineo's exact 2FA form (<select name="idType"> + <input type="hidden" name="enteredid">)
     if (last4Digits && activeCookie) {
-      const verifyPayload = new URLSearchParams();
-      if (incomingHidden && typeof incomingHidden === 'object') {
-        Object.entries(incomingHidden).forEach(([k, v]) => verifyPayload.append(k, String(v)));
-      }
-      verifyPayload.append(incomingSelectName || 'verify_type', verifyType || 'father');
-
       const digits = String(last4Digits).trim();
-      if (Array.isArray(incomingTextNames) && incomingTextNames.length >= 4) {
-        // 4 separate 1-char boxes (e.g. d1, d2, d3, d4)
-        incomingTextNames.slice(0, 4).forEach((fieldName, idx) => {
-          verifyPayload.append(fieldName, digits[idx] || '');
-        });
-      } else if (Array.isArray(incomingTextNames) && incomingTextNames.length === 1) {
-        verifyPayload.append(incomingTextNames[0], digits);
-      } else {
-        verifyPayload.append('last4', digits);
-        verifyPayload.append('digits', digits);
+      const verifyPayload = new URLSearchParams();
+      verifyPayload.append(incomingSelectName || 'idType', String(verifyType || '1'));
+
+      let hasEnteredId = false;
+      if (Array.isArray(incomingHiddenPairs) && incomingHiddenPairs.length > 0) {
+        for (const [k, v] of incomingHiddenPairs) {
+          if (k === 'enteredid') {
+            verifyPayload.append('enteredid', digits);
+            hasEnteredId = true;
+          } else {
+            verifyPayload.append(k, String(v));
+          }
+        }
+      }
+      if (!hasEnteredId) {
+        verifyPayload.append('enteredid', digits);
       }
 
       const verifyRes = await fetch(PORTAL_URL, {
@@ -189,11 +196,35 @@ export default async function handler(req, res) {
           Origin: 'https://parents.nie.ac.in',
         },
         body: verifyPayload.toString(),
-        redirect: 'follow',
+        redirect: 'manual',
       });
-      dashHtml = await verifyRes.text();
+
+      const verifyCookies = (verifyRes.headers.get('set-cookie') || '')
+        .split(',')
+        .map((c) => c.split(';')[0].trim())
+        .filter(Boolean)
+        .join('; ');
+      if (verifyCookies) activeCookie = verifyCookies;
+
+      let nextUrl = verifyRes.headers.get('location');
+      if (nextUrl) {
+        if (!nextUrl.startsWith('http')) {
+          nextUrl = `https://parents.nie.ac.in/${nextUrl.replace(/^\//, '')}`;
+        }
+        const followRes = await fetch(nextUrl, {
+          headers: {
+            ...browserHeaders,
+            Cookie: activeCookie,
+            Referer: PORTAL_URL,
+          },
+          redirect: 'follow',
+        });
+        dashHtml = await followRes.text();
+      } else {
+        dashHtml = await verifyRes.text();
+      }
     } else {
-      // STEP A: Initial USN + DOB login
+      // STEP 1: Initial USN + Encoded DOB login
       const initRes = await fetch(PORTAL_URL, { headers: browserHeaders });
       const setCookieHeader = initRes.headers.get('set-cookie') || '';
       const sessionCookie = setCookieHeader
@@ -239,6 +270,17 @@ export default async function handler(req, res) {
         .join('; ');
       activeCookie = newCookies || sessionCookie;
 
+      const loginBody = await loginRes.text();
+      if (isTwoFactorPage(loginBody)) {
+        const formMeta = parseContineo2FAForm(loginBody);
+        return res.status(200).json({
+          ok: false,
+          requires2FA: true,
+          sessionCookie: activeCookie,
+          ...formMeta,
+        });
+      }
+
       let nextUrl = loginRes.headers.get('location');
       if (nextUrl && !nextUrl.startsWith('http')) {
         nextUrl = `https://parents.nie.ac.in/${nextUrl.replace(/^\//, '')}`;
@@ -259,9 +301,8 @@ export default async function handler(req, res) {
       dashHtml = await dashRes.text();
     }
 
-    // Check if Contineo intercepted with "Select Verification Type / Enter Last 4 Digits"
-    if (/Select Verification Type|Enter Last 4 Digits/i.test(dashHtml)) {
-      const formMeta = parseVerificationForm(dashHtml);
+    if (isTwoFactorPage(dashHtml)) {
+      const formMeta = parseContineo2FAForm(dashHtml);
       return res.status(200).json({
         ok: false,
         requires2FA: true,
@@ -273,10 +314,12 @@ export default async function handler(req, res) {
     const subjects = parseSubjectsFromDashboard(dashHtml);
 
     if (subjects.length === 0) {
+      const portalAlert = extractPortalAlert(dashHtml);
       return res.status(401).json({
         ok: false,
-        error: 'Login failed or 4-digit verification did not match NIE portal records.',
-        debugSnippet: dashHtml.slice(0, 400),
+        error: portalAlert
+          ? `NIE Portal Message: ${portalAlert}`
+          : 'Login failed: Verify USN, Date of Birth (DD/MM/YYYY), or the 4-digit mobile number.',
       });
     }
 
@@ -290,4 +333,5 @@ export default async function handler(req, res) {
     return res.status(500).json({ ok: false, error: err.message });
   }
 }
+
 
