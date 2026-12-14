@@ -1,4 +1,4 @@
-// api/attendance.js — Vercel Serverless Function for parents.nie.ac.in (Exact Attendance + Auto-Timetable)
+// api/attendance.js — Vercel Serverless Function for parents.nie.ac.in (Exact Gauge Attendance + Auto-Timetable)
 
 function extractCookies(res) {
   if (typeof res.headers.getSetCookie === 'function') {
@@ -99,7 +99,7 @@ function parseSubjectsFromDashboard(dashHtml) {
     }
   }
 
-  // 2. Specifically parse #gaugeTypeMulti (type: "gauge", max: 100) — handles trailing comma in columns: [[...],]
+  // 2. Parse #gaugeTypeMulti (type: "gauge", max: 100) — exact live attendance percentages
   const bbBlocks = [...dashHtml.matchAll(/bb\.generate\s*\(\s*\{([\s\S]*?)\}\s*\)\s*;/gi)];
   const gaugeBlock =
     bbBlocks.find((b) => /gaugeTypeMulti|type\s*:\s*["']gauge["']|max\s*:\s*100/i.test(b[1])) ||
@@ -129,50 +129,30 @@ function parseSubjectsFromDashboard(dashHtml) {
 }
 
 function parseExactAttendanceFromDetailHtml(html) {
-  // Look for patterns like "Present : 18" / "Total : 20" or table summary rows
-  const text = cleanHtmlText(html);
-  const ratioMatch = text.match(/(\d+)\s*\/\s*(\d+)/);
-  const pctMatch = text.match(/(\d{1,3}(?:\.\d+)?)\s*%/);
+  // Count explicit Present vs Absent table cells (never match random dates like 2/11!)
+  const cellMatches = [...html.matchAll(/<td[^>]*>([\s\S]*?)<\/td>/gi)];
+  let presentCount = 0;
+  let absentCount = 0;
 
-  const presentMatch = text.match(/(?:Present|Attended)\s*[:\-]?\s*(\d+)/i);
-  const totalMatch = text.match(/(?:Total|Conducted|Classes)\s*[:\-]?\s*(\d+)/i);
-
-  if (presentMatch && totalMatch) {
-    const attended = parseInt(presentMatch[1], 10);
-    const conducted = parseInt(totalMatch[1], 10);
-    if (conducted > 0 && attended <= conducted) {
-      return {
-        attended,
-        conducted,
-        percentage: Number(((attended / conducted) * 100).toFixed(1)),
-      };
-    }
+  for (const m of cellMatches) {
+    const cellText = cleanHtmlText(m[1]).toUpperCase();
+    if (cellText === 'PRESENT' || cellText === 'P') presentCount += 1;
+    else if (cellText === 'ABSENT' || cellText === 'A') absentCount += 1;
   }
 
-  if (ratioMatch) {
-    const attended = parseInt(ratioMatch[1], 10);
-    const conducted = parseInt(ratioMatch[2], 10);
-    if (conducted > 0 && attended <= conducted) {
-      return {
-        attended,
-        conducted,
-        percentage: Number(((attended / conducted) * 100).toFixed(1)),
-      };
-    }
-  }
-
-  if (pctMatch) {
-    const pct = parseFloat(pctMatch[1]);
-    if (pct >= 0 && pct <= 100) {
-      return { percentage: pct };
-    }
+  const total = presentCount + absentCount;
+  if (total > 0) {
+    return {
+      attended: presentCount,
+      conducted: total,
+      percentage: Number(((presentCount / total) * 100).toFixed(1)),
+    };
   }
 
   return null;
 }
 
 function parseContineoTimetable(ttHtml, knownCodes) {
-  const days = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
   const dayAliases = {
     MON: 'Monday',
     MONDAY: 'Monday',
@@ -217,7 +197,6 @@ function parseContineoTimetable(ttHtml, knownCodes) {
       const span = colspanMatch ? Math.min(2, Math.max(1, parseInt(colspanMatch[1], 10))) : 1;
       const cellText = cleanHtmlText(cellMatches[c][1]).toUpperCase();
 
-      // Skip lunch/tea break columns
       if (/BREAK|LUNCH/i.test(cellText)) continue;
 
       const matchedCode =
@@ -338,7 +317,7 @@ export default async function handler(req, res) {
       });
     }
 
-    // Fetch exact attended/conducted counts from each subject's attendencelist URL in parallel
+    // Fetch attendencelist in parallel; NEVER overwrite an existing non-zero #gaugeTypeMulti percentage!
     await Promise.all(
       subjects.map(async (subj) => {
         if (!subj.attendanceUrl) return;
@@ -353,9 +332,9 @@ export default async function handler(req, res) {
           const attHtml = await attRes.text();
           const detail = parseExactAttendanceFromDetailHtml(attHtml);
           if (detail) {
-            if (typeof detail.attended === 'number') subj.attended = detail.attended;
-            if (typeof detail.conducted === 'number') subj.conducted = detail.conducted;
-            if (typeof detail.percentage === 'number' && detail.percentage > 0) {
+            subj.attended = detail.attended;
+            subj.conducted = detail.conducted;
+            if (subj.percentage === 0 && detail.percentage > 0) {
               subj.percentage = detail.percentage;
             }
           }
