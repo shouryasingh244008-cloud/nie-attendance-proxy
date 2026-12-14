@@ -1,5 +1,36 @@
 // api/attendance.js — Vercel Serverless Function for parents.nie.ac.in (Dynamic 2FA for All Students)
 
+function extractCookies(res) {
+  if (typeof res.headers.getSetCookie === 'function') {
+    return res.headers
+      .getSetCookie()
+      .map((c) => c.split(';')[0].trim())
+      .filter(Boolean)
+      .join('; ');
+  }
+  const raw = res.headers.get('set-cookie') || '';
+  return raw
+    .split(/,(?=\s*[a-zA-Z0-9_-]+=)/)
+    .map((c) => c.split(';')[0].trim())
+    .filter(Boolean)
+    .join('; ');
+}
+
+function mergeCookies(oldCookie, newCookie) {
+  const map = new Map();
+  for (const part of `${oldCookie}; ${newCookie}`.split(';')) {
+    const trimmed = part.trim();
+    if (!trimmed) continue;
+    const eqIdx = trimmed.indexOf('=');
+    if (eqIdx > 0) {
+      map.set(trimmed.slice(0, eqIdx).trim(), trimmed.slice(eqIdx + 1).trim());
+    }
+  }
+  return Array.from(map.entries())
+    .map(([k, v]) => `${k}=${v}`)
+    .join('; ');
+}
+
 function encodeContineoDOB(yyyy, mm, dd) {
   const dobStr = `${yyyy}-${String(mm).padStart(2, '0')}-${String(dd).padStart(2, '0')}`;
   const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
@@ -197,12 +228,7 @@ export default async function handler(req, res) {
         redirect: 'manual',
       });
 
-      const verifyCookies = (verifyRes.headers.get('set-cookie') || '')
-        .split(',')
-        .map((c) => c.split(';')[0].trim())
-        .filter(Boolean)
-        .join('; ');
-      if (verifyCookies) activeCookie = verifyCookies;
+      activeCookie = mergeCookies(activeCookie, extractCookies(verifyRes));
 
       let nextUrl = verifyRes.headers.get('location');
       if (nextUrl) {
@@ -222,14 +248,9 @@ export default async function handler(req, res) {
         dashHtml = await verifyRes.text();
       }
     } else {
-      // STEP 1: Initial USN + Encoded DOB login ONLY (no hardcoded idType or enteredid)
+      // STEP 1: Initial USN + Encoded DOB login ONLY
       const initRes = await fetch(PORTAL_URL, { headers: browserHeaders });
-      const setCookieHeader = initRes.headers.get('set-cookie') || '';
-      const sessionCookie = setCookieHeader
-        .split(',')
-        .map((c) => c.split(';')[0].trim())
-        .filter(Boolean)
-        .join('; ');
+      const sessionCookie = extractCookies(initRes);
       const initHtml = await initRes.text();
 
       const tokenMatch = initHtml.match(/name="([a-f0-9]{32})"\s+value="1"/);
@@ -258,12 +279,7 @@ export default async function handler(req, res) {
         redirect: 'manual',
       });
 
-      const newCookies = (loginRes.headers.get('set-cookie') || '')
-        .split(',')
-        .map((c) => c.split(';')[0].trim())
-        .filter(Boolean)
-        .join('; ');
-      activeCookie = newCookies || sessionCookie;
+      activeCookie = mergeCookies(sessionCookie, extractCookies(loginRes));
 
       const loginBody = await loginRes.text();
       if (isTwoFactorPage(loginBody)) {
