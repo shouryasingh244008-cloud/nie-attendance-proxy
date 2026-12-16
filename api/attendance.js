@@ -1,5 +1,4 @@
-// api/attendance.js — Vercel Serverless Function for parents.nie.ac.in
-// Dynamically parses Contineo Login & 2-Step Verification forms + extracts exact student profile & attendance.
+// api/attendance.js — Restored Working Vercel Serverless Function for parents.nie.ac.in
 
 function extractCookies(res) {
   if (typeof res.headers.getSetCookie === 'function') {
@@ -32,7 +31,7 @@ function mergeCookies(oldCookie, newCookie) {
     .join('; ');
 }
 
-// Contineo's exact client-side password encoder (random 2 digits every 2 chars + Base64)
+// Original working Contineo DOB encoder: yyyy-mm-dd with random 2 digits every 2 chars + Base64
 function encodeContineoDOB(dobStr) {
   const rand2 = () => String(Math.floor(Math.random() * 90 + 10));
   let scrambled = rand2();
@@ -222,9 +221,7 @@ export default async function handler(req, res) {
     'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
 
   try {
-    // ------------------------------------------------------------------------
-    // STEP 1: Fetch login page to acquire session cookie & Joomla CSRF token
-    // ------------------------------------------------------------------------
+    // 1. Fetch login page & Joomla CSRF token
     const initRes = await fetch(`${BASE_URL}/index.php`, {
       method: 'GET',
       headers: { 'User-Agent': UA },
@@ -240,12 +237,11 @@ export default async function handler(req, res) {
     const cleanDD = String(dd).padStart(2, '0');
     const cleanMM = String(mm).padStart(2, '0');
     const cleanYYYY = String(yyyy);
-    const dobFormatted = `${cleanDD}-${cleanMM}-${cleanYYYY}`;
+    // CRITICAL: Contineo encodes YYYY-MM-DD (not DD-MM-YYYY)!
+    const dobFormatted = `${cleanYYYY}-${cleanMM}-${cleanDD}`;
     const encodedPasswd = encodeContineoDOB(dobFormatted);
 
-    // ------------------------------------------------------------------------
-    // STEP 2: Submit USN + Encoded DOB + DD/MM/YYYY with task=loginOtp
-    // ------------------------------------------------------------------------
+    // 2. Submit Step 1 Login with task=loginOtp
     const formParams = new URLSearchParams();
     formParams.append('username', usn.trim().toUpperCase());
     formParams.append('dd', cleanDD);
@@ -282,7 +278,7 @@ export default async function handler(req, res) {
       nextLocation = `${BASE_URL}/${nextLocation.replace(/^\/+/, '')}`;
     }
 
-    let pageRes = await fetch(nextLocation, {
+    const pageRes = await fetch(nextLocation, {
       method: 'GET',
       headers: {
         'User-Agent': UA,
@@ -293,15 +289,8 @@ export default async function handler(req, res) {
     cookies = mergeCookies(cookies, extractCookies(pageRes));
     let dashboardHtml = await pageRes.text();
 
-    // ------------------------------------------------------------------------
-    // STEP 3: Dynamically Parse & Submit Contineo 2-Step Verification Form
-    // ------------------------------------------------------------------------
-    const is2FAPage =
-      /enteredid|idType|Last\s*4\s*Digits|2-Step\s*Verification|Verify\s*Mobile/i.test(
-        dashboardHtml
-      ) && !/gaugeTypeMulti/i.test(dashboardHtml);
-
-    if (is2FAPage) {
+    // 3. Submit Step 2 Verification (idType + enteredid + task=login + action=result_form)
+    if (/enteredid|idType/i.test(dashboardHtml) && !/gaugeTypeMulti/i.test(dashboardHtml)) {
       if (!last4Digits || String(last4Digits).trim().length !== 4) {
         return res.status(200).json({
           ok: false,
@@ -313,22 +302,10 @@ export default async function handler(req, res) {
       const digits = String(last4Digits).trim();
       const twoFaParams = new URLSearchParams();
 
-      // Extract the specific <form> that contains the 2FA verification inputs
       const forms = dashboardHtml.match(/<form[\s\S]*?<\/form>/gi) || [dashboardHtml];
       const verifyForm =
-        forms.find((f) => /enteredid|idType|Last\s*4\s*Digits|2-Step|otp/i.test(f)) ||
-        forms[forms.length - 1];
+        forms.find((f) => /enteredid|idType/i.test(f)) || forms[forms.length - 1];
 
-      // Extract form action URL if present
-      const actionMatch = verifyForm.match(/<form[^>]+action=["']([^"']+)["']/i);
-      let formActionUrl = actionMatch
-        ? actionMatch[1].replace(/&amp;/g, '&')
-        : `${BASE_URL}/index.php`;
-      if (!formActionUrl.startsWith('http')) {
-        formActionUrl = `${BASE_URL}/${formActionUrl.replace(/^\/+/, '')}`;
-      }
-
-      // Copy ALL hidden fields from the 2FA form verbatim
       const hiddenRegex = /<input[^>]+type=["']hidden["'][^>]*>/gi;
       let hMatch;
       while ((hMatch = hiddenRegex.exec(verifyForm)) !== null) {
@@ -340,46 +317,13 @@ export default async function handler(req, res) {
         }
       }
 
-      // Copy <select> field name (e.g., idType)
-      const selectMatch = verifyForm.match(/<select[^>]+name=["']([^"']+)["']/i);
-      if (selectMatch) {
-        twoFaParams.set(selectMatch[1], String(verifyType || '1'));
-      } else {
-        twoFaParams.set('idType', String(verifyType || '1'));
-      }
-
-      // Detect all visible text/number/password inputs inside the 2FA form
-      const textInputNames = [];
-      const textInputRegex = /<input[^>]*>/gi;
-      let tMatch;
-      while ((tMatch = textInputRegex.exec(verifyForm)) !== null) {
-        const tag = tMatch[0];
-        const typeM = tag.match(/type=["']([^"']+)["']/i);
-        const typeVal = (typeM ? typeM[1] : 'text').toLowerCase();
-        if (['text', 'tel', 'number', 'password'].includes(typeVal)) {
-          const nameM = tag.match(/name=["']([^"']+)["']/i);
-          if (nameM && nameM[1]) {
-            textInputNames.push(nameM[1]);
-          }
-        }
-      }
-
-      if (textInputNames.length === 4) {
-        // 4 separate single-digit boxes
-        textInputNames.forEach((fieldName, idx) => {
-          twoFaParams.set(fieldName, digits[idx] || '');
-        });
-      } else if (textInputNames.length > 0) {
-        textInputNames.forEach((fieldName) => {
-          twoFaParams.set(fieldName, digits);
-        });
-      }
-
-      // Ensure Contineo's standard 2FA parameters are always populated
+      twoFaParams.set('idType', String(verifyType || '1'));
       twoFaParams.set('enteredid', digits);
-      if (!twoFaParams.has('option')) twoFaParams.set('option', 'com_user');
+      twoFaParams.set('option', 'com_user');
+      twoFaParams.set('task', 'login');
+      twoFaParams.set('action', 'result_form');
 
-      const verifyRes = await fetch(formActionUrl, {
+      const verifyRes = await fetch(`${BASE_URL}/index.php`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/x-www-form-urlencoded',
@@ -407,34 +351,16 @@ export default async function handler(req, res) {
       dashboardHtml = await finalDashRes.text();
     }
 
-    // Check if Contineo returned any system alert / error message
-    const systemMsgMatch = dashboardHtml.match(
-      /<dd class=["'][^"']*message[^"']*["'][^>]*>([\s\S]*?)<\/dd>/i
-    );
-    if (systemMsgMatch) {
-      const msg = cleanHtmlText(systemMsgMatch[1]);
-      if (msg) {
-        return res.status(401).json({
-          ok: false,
-          error: `NIE Portal Message: ${msg}`,
-        });
-      }
-    }
-
     const subjects = parseExactAttendanceFromDashboard(dashboardHtml);
     const profile = parseStudentProfileFromDashboard(dashboardHtml, usn);
 
     if (subjects.length === 0) {
-      const pageSnippet = cleanHtmlText(
-        dashboardHtml.replace(/<script[\s\S]*?<\/script>/gi, ' ').replace(/<style[\s\S]*?<\/style>/gi, ' ')
-      ).slice(0, 180);
       return res.status(401).json({
         ok: false,
-        error: `NIE Portal Response: "${pageSnippet || 'Session redirected back to login'}"`,
+        error: 'Could not read attendance dashboard from parents.nie.ac.in. Double-check USN, DOB, and 4-digit mobile suffix.',
       });
     }
 
-    // Optional: Fetch Contineo Timetable page if populated by NIE
     let timetable = null;
     try {
       const ttRes = await fetch(
@@ -466,3 +392,4 @@ export default async function handler(req, res) {
     });
   }
 }
+
