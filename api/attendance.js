@@ -1,4 +1,4 @@
-// api/attendance.js — Restored Working Vercel Serverless Function for parents.nie.ac.in
+// api/attendance.js — Vercel Serverless Function for parents.nie.ac.in
 
 function extractCookies(res) {
   if (typeof res.headers.getSetCookie === 'function') {
@@ -31,7 +31,6 @@ function mergeCookies(oldCookie, newCookie) {
     .join('; ');
 }
 
-// Original working Contineo DOB encoder: yyyy-mm-dd with random 2 digits every 2 chars + Base64
 function encodeContineoDOB(dobStr) {
   const rand2 = () => String(Math.floor(Math.random() * 90 + 10));
   let scrambled = rand2();
@@ -101,6 +100,7 @@ function parseStudentProfileFromDashboard(html, usn) {
 function parseExactAttendanceFromDashboard(html) {
   const subjectsByCode = new Map();
 
+  // 1. Parse course table rows
   const rowRegex = /<tr[^>]*>([\s\S]*?)<\/tr>/gi;
   let rowMatch;
   while ((rowMatch = rowRegex.exec(html)) !== null) {
@@ -116,10 +116,18 @@ function parseExactAttendanceFromDashboard(html) {
       if (/^[0-9A-Z]{6,12}$/.test(codeCandidate) && /\d/.test(codeCandidate)) {
         const courseName = cells[1];
         if (courseName && courseName.length > 2 && !/course\s*code/i.test(codeCandidate)) {
+          let pctFromRow = null;
+          for (let i = 2; i < cells.length; i += 1) {
+            const pctM = cells[i].match(/([0-9]{1,3}(?:\.[0-9]+)?)\s*%/);
+            if (pctM) {
+              pctFromRow = Number(pctM[1]);
+              break;
+            }
+          }
           subjectsByCode.set(codeCandidate, {
             code: codeCandidate,
             name: courseName,
-            percentage: null,
+            percentage: pctFromRow,
             attended: null,
             conducted: null,
           });
@@ -128,26 +136,23 @@ function parseExactAttendanceFromDashboard(html) {
     }
   }
 
-  const gaugeScriptMatch = html.match(
-    /bindto\s*:\s*['"]#gaugeTypeMulti['"][\s\S]*?columns\s*:\s*(\[[\s\S]*?\])\s*,/i
-  );
-  if (gaugeScriptMatch) {
-    const pairRegex = /\[\s*['"]([0-9A-Z]{5,14})['"]\s*,\s*([0-9]+(?:\.[0-9]+)?)\s*\]/gi;
-    let pMatch;
-    while ((pMatch = pairRegex.exec(gaugeScriptMatch[1])) !== null) {
-      const code = pMatch[1].toUpperCase();
-      const pct = Number(pMatch[2]);
-      if (subjectsByCode.has(code)) {
-        subjectsByCode.get(code).percentage = pct;
-      } else {
-        subjectsByCode.set(code, {
-          code,
-          name: code,
-          percentage: pct,
-          attended: null,
-          conducted: null,
-        });
-      }
+  // 2. Parse gauge chart columns anywhere in dashboard scripts
+  const pairRegex = /\[\s*['"]([0-9A-Z]{5,14})['"]\s*,\s*([0-9]+(?:\.[0-9]+)?)\s*\]/gi;
+  let pMatch;
+  while ((pMatch = pairRegex.exec(html)) !== null) {
+    const code = pMatch[1].toUpperCase();
+    const pct = Number(pMatch[2]);
+    if (!/\d/.test(code) || pct > 100) continue;
+    if (subjectsByCode.has(code)) {
+      subjectsByCode.get(code).percentage = pct;
+    } else {
+      subjectsByCode.set(code, {
+        code,
+        name: code,
+        percentage: pct,
+        attended: null,
+        conducted: null,
+      });
     }
   }
 
@@ -195,18 +200,51 @@ function parseContineoTimetable(ttHtml, validCodes) {
   return matchedAny ? grid : null;
 }
 
+async function followRedirects(url, initialOptions, cookies) {
+  let currentUrl = url;
+  let currentOptions = { ...initialOptions, redirect: 'manual' };
+  let activeCookies = cookies;
+  let lastRes = null;
+
+  for (let hop = 0; hop < 6; hop += 1) {
+    lastRes = await fetch(currentUrl, {
+      ...currentOptions,
+      headers: {
+        ...(currentOptions.headers || {}),
+        Cookie: activeCookies,
+      },
+    });
+    activeCookies = mergeCookies(activeCookies, extractCookies(lastRes));
+
+    if ([301, 302, 303, 307, 308].includes(lastRes.status)) {
+      const loc = lastRes.headers.get('location');
+      if (!loc) break;
+      currentUrl = loc.startsWith('http')
+        ? loc
+        : `https://parents.nie.ac.in/${loc.replace(/^\/+/, '')}`;
+      currentOptions = {
+        method: 'GET',
+        headers: {
+          'User-Agent': initialOptions.headers['User-Agent'],
+          Referer: currentUrl,
+        },
+      };
+    } else {
+      break;
+    }
+  }
+
+  const html = lastRes ? await lastRes.text() : '';
+  return { html, cookies: activeCookies, finalUrl: currentUrl };
+}
+
 export default async function handler(req, res) {
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS');
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
 
-  if (req.method === 'OPTIONS') {
-    return res.status(200).end();
-  }
-
-  if (req.method !== 'POST') {
-    return res.status(405).json({ ok: false, error: 'Method not allowed' });
-  }
+  if (req.method === 'OPTIONS') return res.status(200).end();
+  if (req.method !== 'POST') return res.status(405).json({ ok: false, error: 'Method not allowed' });
 
   const { usn, dd, mm, yyyy, verifyType, last4Digits } = req.body || {};
   if (!usn || !dd || !mm || !yyyy) {
@@ -221,7 +259,7 @@ export default async function handler(req, res) {
     'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
 
   try {
-    // 1. Fetch login page & Joomla CSRF token
+    // 1. GET login page & CSRF token
     const initRes = await fetch(`${BASE_URL}/index.php`, {
       method: 'GET',
       headers: { 'User-Agent': UA },
@@ -237,11 +275,10 @@ export default async function handler(req, res) {
     const cleanDD = String(dd).padStart(2, '0');
     const cleanMM = String(mm).padStart(2, '0');
     const cleanYYYY = String(yyyy);
-    // CRITICAL: Contineo encodes YYYY-MM-DD (not DD-MM-YYYY)!
     const dobFormatted = `${cleanYYYY}-${cleanMM}-${cleanDD}`;
     const encodedPasswd = encodeContineoDOB(dobFormatted);
 
-    // 2. Submit Step 1 Login with task=loginOtp
+    // 2. POST Step 1 login (follow redirects cleanly while keeping cookies)
     const formParams = new URLSearchParams();
     formParams.append('username', usn.trim().toUpperCase());
     formParams.append('dd', cleanDD);
@@ -257,40 +294,24 @@ export default async function handler(req, res) {
       formParams.append(csrfTokenName, '1');
     }
 
-    const loginRes = await fetch(`${BASE_URL}/index.php`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/x-www-form-urlencoded',
-        'User-Agent': UA,
-        Cookie: cookies,
-        Referer: `${BASE_URL}/index.php`,
+    const step1 = await followRedirects(
+      `${BASE_URL}/index.php`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded',
+          'User-Agent': UA,
+          Referer: `${BASE_URL}/index.php`,
+        },
+        body: formParams.toString(),
       },
-      body: formParams.toString(),
-      redirect: 'manual',
-    });
+      cookies
+    );
+    cookies = step1.cookies;
+    let dashboardHtml = step1.html;
 
-    cookies = mergeCookies(cookies, extractCookies(loginRes));
-
-    let nextLocation =
-      loginRes.headers.get('location') ||
-      `${BASE_URL}/index.php?option=com_studentdashboard&controller=studentdashboard&task=dashboard`;
-    if (nextLocation && !nextLocation.startsWith('http')) {
-      nextLocation = `${BASE_URL}/${nextLocation.replace(/^\/+/, '')}`;
-    }
-
-    const pageRes = await fetch(nextLocation, {
-      method: 'GET',
-      headers: {
-        'User-Agent': UA,
-        Cookie: cookies,
-        Referer: `${BASE_URL}/index.php`,
-      },
-    });
-    cookies = mergeCookies(cookies, extractCookies(pageRes));
-    let dashboardHtml = await pageRes.text();
-
-    // 3. Submit Step 2 Verification (idType + enteredid + task=login + action=result_form)
-    if (/enteredid|idType/i.test(dashboardHtml) && !/gaugeTypeMulti/i.test(dashboardHtml)) {
+    // 3. POST Step 2 Verification (if 2FA form is shown)
+    if (/enteredid|idType/i.test(dashboardHtml)) {
       if (!last4Digits || String(last4Digits).trim().length !== 4) {
         return res.status(200).json({
           ok: false,
@@ -323,56 +344,69 @@ export default async function handler(req, res) {
       twoFaParams.set('task', 'login');
       twoFaParams.set('action', 'result_form');
 
-      const verifyRes = await fetch(`${BASE_URL}/index.php`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/x-www-form-urlencoded',
-          'User-Agent': UA,
-          Cookie: cookies,
-          Referer: nextLocation,
+      const step2 = await followRedirects(
+        `${BASE_URL}/index.php`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/x-www-form-urlencoded',
+            'User-Agent': UA,
+            Referer: step1.finalUrl || `${BASE_URL}/index.php`,
+          },
+          body: twoFaParams.toString(),
         },
-        body: twoFaParams.toString(),
-        redirect: 'manual',
-      });
-      cookies = mergeCookies(cookies, extractCookies(verifyRes));
-
-      let after2FaUrl =
-        verifyRes.headers.get('location') ||
-        `${BASE_URL}/index.php?option=com_studentdashboard&controller=studentdashboard&task=dashboard`;
-      if (!after2FaUrl.startsWith('http')) {
-        after2FaUrl = `${BASE_URL}/${after2FaUrl.replace(/^\/+/, '')}`;
-      }
-
-      const finalDashRes = await fetch(after2FaUrl, {
-        method: 'GET',
-        headers: { 'User-Agent': UA, Cookie: cookies },
-      });
-      cookies = mergeCookies(cookies, extractCookies(finalDashRes));
-      dashboardHtml = await finalDashRes.text();
+        cookies
+      );
+      cookies = step2.cookies;
+      dashboardHtml = step2.html;
     }
 
-    const subjects = parseExactAttendanceFromDashboard(dashboardHtml);
+    let subjects = parseExactAttendanceFromDashboard(dashboardHtml);
+
+    // Fallback explicit dashboard GET if POST landed on home wrapper
+    if (subjects.length === 0) {
+      const explicitDash = await followRedirects(
+        `${BASE_URL}/index.php?option=com_studentdashboard&controller=studentdashboard&task=dashboard`,
+        {
+          method: 'GET',
+          headers: { 'User-Agent': UA },
+        },
+        cookies
+      );
+      cookies = explicitDash.cookies;
+      if (parseExactAttendanceFromDashboard(explicitDash.html).length > 0) {
+        dashboardHtml = explicitDash.html;
+        subjects = parseExactAttendanceFromDashboard(dashboardHtml);
+      }
+    }
+
     const profile = parseStudentProfileFromDashboard(dashboardHtml, usn);
 
     if (subjects.length === 0) {
+      const alertMatch =
+        dashboardHtml.match(/<div[^>]*class=["'][^"']*(?:alert|error|warning|uk-alert)[^"']*["'][^>]*>([\s\S]*?)<\/div>/i) ||
+        dashboardHtml.match(/<dd[^>]*class=["'][^"']*error[^"']*["'][^>]*>([\s\S]*?)<\/dd>/i);
+      const alertText = alertMatch ? cleanHtmlText(alertMatch[1]) : '';
       return res.status(401).json({
         ok: false,
-        error: 'Could not read attendance dashboard from parents.nie.ac.in. Double-check USN, DOB, and 4-digit mobile suffix.',
+        error: alertText
+          ? `NIE Portal Message: ${alertText}`
+          : 'Could not read attendance dashboard from parents.nie.ac.in. Double-check USN, DOB, and 4-digit mobile suffix.',
       });
     }
 
     let timetable = null;
     try {
-      const ttRes = await fetch(
+      const ttStep = await followRedirects(
         `${BASE_URL}/index.php?option=com_studentdashboard&controller=studentdashboard&task=timetable`,
         {
           method: 'GET',
-          headers: { 'User-Agent': UA, Cookie: cookies },
-        }
+          headers: { 'User-Agent': UA },
+        },
+        cookies
       );
-      const ttHtml = await ttRes.text();
       timetable = parseContineoTimetable(
-        ttHtml,
+        ttStep.html,
         subjects.map((s) => s.code)
       );
     } catch (_) {
