@@ -35,21 +35,21 @@ export default async function handler(req, res) {
     });
 
     const initHtml = await initRes.text();
-    const initCookies = extractCookies(initRes);
+    let authCookie = extractCookies(initRes);
 
     // Extract 32-char hex Joomla CSRF token (<input type="hidden" name="<32hex>" value="1">)
     const csrfMatch = initHtml.match(/name="([a-f0-9]{32})"\s+value="1"/i);
     const csrfTokenName = csrfMatch ? csrfMatch[1] : null;
 
-    // Contineo encodes DOB password as Base64(YYYY-MM-DD)
+    // Contineo's exact custom encode() algorithm: Base64(YYYY-MM-DD with 2 random digits every 2 chars)
     const cleanDD = String(dd).padStart(2, '0');
     const cleanMM = String(mm).padStart(2, '0');
     const cleanYYYY = String(yyyy);
     const dobFormatted = `${cleanYYYY}-${cleanMM}-${cleanDD}`;
-    const encodedPasswd = Buffer.from(dobFormatted, 'utf-8').toString('base64');
+    const encodedPasswd = encodeContineoDOB(dobFormatted);
 
     // ------------------------------------------------------------------------
-    // STEP 2: Submit credentials + 2-Step Verification directly in single POST
+    // STEP 2: Submit USN + Encoded DOB Login Form
     // ------------------------------------------------------------------------
     const formParams = new URLSearchParams();
     formParams.append('username', usn.trim().toUpperCase());
@@ -60,10 +60,6 @@ export default async function handler(req, res) {
     if (csrfTokenName) {
       formParams.append(csrfTokenName, '1');
     }
-    if (last4Digits && String(last4Digits).trim().length === 4) {
-      formParams.append('idType', String(verifyType || '1'));
-      formParams.append('enteredid', String(last4Digits).trim());
-    }
 
     const loginRes = await fetch(`${BASE_URL}/index.php`, {
       method: 'POST',
@@ -71,27 +67,96 @@ export default async function handler(req, res) {
       headers: {
         'User-Agent': USER_AGENT,
         'Content-Type': 'application/x-www-form-urlencoded',
-        Cookie: initCookies,
+        Cookie: authCookie,
         Referer: `${BASE_URL}/index.php`,
       },
       body: formParams.toString(),
     });
 
-    const authCookie = mergeCookies(initCookies, extractCookies(loginRes));
-    const redirectLoc = loginRes.headers.get('location') || '';
-    const loginBody = await loginRes.text();
+    authCookie = mergeCookies(authCookie, extractCookies(loginRes));
+    let redirectLoc = loginRes.headers.get('location') || '';
+    let currentHtml = await loginRes.text();
 
-    // Check if Contineo is prompting for 2FA because 4 digits weren't supplied yet
-    if (
-      !last4Digits &&
-      (/Select Verification Type|Enter Last 4 Digits|id-type-select/i.test(loginBody) ||
-        /2fa|verify/i.test(redirectLoc))
-    ) {
-      return res.status(200).json({ ok: false, requires2FA: true });
+    if (redirectLoc) {
+      const nextUrl = redirectLoc.startsWith('http')
+        ? redirectLoc
+        : `${BASE_URL}/${redirectLoc.replace(/^\//, '')}`;
+      const redirRes = await fetch(nextUrl, {
+        method: 'GET',
+        redirect: 'manual',
+        headers: {
+          'User-Agent': USER_AGENT,
+          Cookie: authCookie,
+          Referer: `${BASE_URL}/index.php`,
+        },
+      });
+      authCookie = mergeCookies(authCookie, extractCookies(redirRes));
+      currentHtml = await redirRes.text();
     }
 
     // ------------------------------------------------------------------------
-    // STEP 3: Fetch Student Dashboard HTML
+    // STEP 3: Complete Contineo 2-Step Verification (Father / Mother / Guardian 4 digits)
+    // ------------------------------------------------------------------------
+    const is2FAPage =
+      /Select Verification Type|Enter Last 4 Digits|idType|enteredid/i.test(currentHtml) ||
+      /2fa|verify/i.test(redirectLoc);
+
+    if (is2FAPage) {
+      if (!last4Digits || String(last4Digits).trim().length !== 4) {
+        return res.status(200).json({ ok: false, requires2FA: true });
+      }
+
+      const twoFaParams = new URLSearchParams();
+      // Preserve all hidden inputs from Contineo's 2FA form (option, task, controller, CSRF token, etc.)
+      const hiddenInputs = [...currentHtml.matchAll(/<input[^>]+type=["']hidden["'][^>]*>/gi)];
+      for (const inp of hiddenInputs) {
+        const nameM = inp[0].match(/name=["']([^"']+)["']/i);
+        const valM = inp[0].match(/value=["']([^"']*)["']/i);
+        if (nameM && nameM[1]) {
+          twoFaParams.set(nameM[1], valM ? valM[1] : '');
+        }
+      }
+
+      twoFaParams.set('idType', String(verifyType || '1'));
+      twoFaParams.set('enteredid', String(last4Digits).trim());
+      if (!twoFaParams.has('option')) twoFaParams.set('option', 'com_studentdashboard');
+      if (!twoFaParams.has('task')) twoFaParams.set('task', 'checkid');
+
+      const formActionMatch = currentHtml.match(/<form[^>]+action=["']([^"']+)["']/i);
+      const post2FaUrl = formActionMatch
+        ? formActionMatch[1].startsWith('http')
+          ? formActionMatch[1].replace(/&amp;/g, '&')
+          : `${BASE_URL}/${formActionMatch[1].replace(/^\//, '').replace(/&amp;/g, '&')}`
+        : `${BASE_URL}/index.php`;
+
+      const verifyRes = await fetch(post2FaUrl, {
+        method: 'POST',
+        redirect: 'manual',
+        headers: {
+          'User-Agent': USER_AGENT,
+          'Content-Type': 'application/x-www-form-urlencoded',
+          Cookie: authCookie,
+          Referer: `${BASE_URL}/index.php`,
+        },
+        body: twoFaParams.toString(),
+      });
+
+      authCookie = mergeCookies(authCookie, extractCookies(verifyRes));
+      const postVerifyLoc = verifyRes.headers.get('location') || '';
+      if (postVerifyLoc) {
+        const dashNext = postVerifyLoc.startsWith('http')
+          ? postVerifyLoc
+          : `${BASE_URL}/${postVerifyLoc.replace(/^\//, '')}`;
+        const followRes = await fetch(dashNext, {
+          method: 'GET',
+          headers: { 'User-Agent': USER_AGENT, Cookie: authCookie },
+        });
+        authCookie = mergeCookies(authCookie, extractCookies(followRes));
+      }
+    }
+
+    // ------------------------------------------------------------------------
+    // STEP 4: Fetch Student Dashboard HTML
     // ------------------------------------------------------------------------
     const dashboardUrl = `${BASE_URL}/index.php?option=com_studentdashboard&controller=studentdashboard&task=dashboard`;
     const dashRes = await fetch(dashboardUrl, {
@@ -105,8 +170,11 @@ export default async function handler(req, res) {
 
     const dashHtml = await dashRes.text();
 
-    if (/Select Verification Type|Enter Last 4 Digits|id-type-select/i.test(dashHtml)) {
-      return res.status(200).json({ ok: false, requires2FA: true });
+    if (/Select Verification Type|Enter Last 4 Digits|enteredid/i.test(dashHtml)) {
+      return res.status(401).json({
+        ok: false,
+        error: '2-Step Verification failed. Please verify the selected parent/guardian and last 4 mobile digits.',
+      });
     }
 
     const studentProfile = parseStudentProfileFromDashboard(dashHtml, usn);
@@ -123,7 +191,7 @@ export default async function handler(req, res) {
     }
 
     // ------------------------------------------------------------------------
-    // STEP 4: Fetch exact per-subject attendance counts & Contineo Time Table
+    // STEP 5: Fetch exact per-subject attendance counts & Contineo Time Table
     // ------------------------------------------------------------------------
     const enrichedSubjects = await Promise.all(
       subjects.map(async (subj) => {
@@ -177,6 +245,18 @@ export default async function handler(req, res) {
 // ============================================================================
 // HELPER FUNCTIONS
 // ============================================================================
+
+function encodeContineoDOB(dobStr) {
+  const rand2 = () => String(Math.floor(Math.random() * 90) + 10);
+  let obfuscated = '';
+  for (let i = 0; i < dobStr.length; i += 2) {
+    obfuscated += dobStr.slice(i, i + 2);
+    if (i + 2 < dobStr.length) {
+      obfuscated += rand2();
+    }
+  }
+  return Buffer.from(obfuscated, 'utf-8').toString('base64');
+}
 
 function extractCookies(response) {
   const raw = response.headers.getSetCookie
@@ -249,7 +329,6 @@ function parseStudentProfileFromDashboard(dashHtml, usn) {
     lastUpdated = updatedLine.replace(/Last Updated On\s*:\s*/i, '').trim();
   }
 
-  // Parse e.g. "B.E-CI, SEM 01, CAI B" -> branch, semester, exact section ("CAI B")
   let branch = '';
   let semester = '';
   let section = '';
@@ -290,7 +369,6 @@ function parseStudentProfileFromDashboard(dashHtml, usn) {
 }
 
 function parseSubjectsFromDashboard(dashHtml) {
-  // 1. Extract exact percentages from Contineo's Billboard.js #gaugeTypeMulti chart
   const gaugePercentages = {};
   const scriptBlocks = dashHtml.match(/<script[\s\S]*?<\/script>/gi) || [];
   for (const script of scriptBlocks) {
@@ -303,7 +381,6 @@ function parseSubjectsFromDashboard(dashHtml) {
     }
   }
 
-  // 2. Extract Course Code, Course Name, and Attendance detail URL from dashboard table rows
   const subjectMap = new Map();
   const rowRegex = /<tr[\s\S]*?<\/tr>/gi;
   let rowMatch;
@@ -319,9 +396,7 @@ function parseSubjectsFromDashboard(dashHtml) {
     const col1 = cleanHtmlText(cells[1]);
     const isNumericOnly = /^\d+(\.\d+)?%?$/.test(col1);
 
-    const attLinkMatch = rowHtml.match(
-      /href="([^"]*task=attendencelist[^"]*)"/i
-    );
+    const attLinkMatch = rowHtml.match(/href="([^"]*task=attendencelist[^"]*)"/i);
     const attendanceUrl = attLinkMatch
       ? `https://parents.nie.ac.in/${attLinkMatch[1].replace(/^\//, '').replace(/&amp;/g, '&')}`
       : null;
@@ -343,7 +418,6 @@ function parseSubjectsFromDashboard(dashHtml) {
     });
   }
 
-  // Ensure any gauge-only course codes are also included
   Object.entries(gaugePercentages).forEach(([code, pct]) => {
     if (!subjectMap.has(code)) {
       subjectMap.set(code, {
@@ -421,3 +495,4 @@ function parseContineoTimetable(ttHtml, subjects) {
   });
   return grid;
 }
+
