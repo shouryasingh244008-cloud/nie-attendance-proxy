@@ -1,6 +1,5 @@
 // api/attendance.js — Vercel Serverless Function for parents.nie.ac.in
-// Extracts: Exact Student Name, Branch, Semester, Section, Last Updated Date,
-// Live Gauge Attendance Percentages, and Auto-Timetable (if published).
+// Dynamically parses Contineo Login & 2-Step Verification forms + extracts exact student profile & attendance.
 
 function extractCookies(res) {
   if (typeof res.headers.getSetCookie === 'function') {
@@ -83,7 +82,6 @@ function parseStudentProfileFromDashboard(html, usn) {
     }
   }
 
-  // Matches e.g. "B.E-CI, SEM 01, CAI B" or "B.E-CS, SEM 03, CSE A"
   const metaLine = lines.find((l) => /B\.E|B\.Tech|SEM\s*\d+/i.test(l) && l.length < 80);
   if (metaLine) {
     const parts = metaLine.split(',').map((p) => p.trim()).filter(Boolean);
@@ -104,7 +102,6 @@ function parseStudentProfileFromDashboard(html, usn) {
 function parseExactAttendanceFromDashboard(html) {
   const subjectsByCode = new Map();
 
-  // 1. Extract course codes and official subject names from dashboard table rows
   const rowRegex = /<tr[^>]*>([\s\S]*?)<\/tr>/gi;
   let rowMatch;
   while ((rowMatch = rowRegex.exec(html)) !== null) {
@@ -132,7 +129,6 @@ function parseExactAttendanceFromDashboard(html) {
     }
   }
 
-  // 2. Extract exact percentages from Contineo's C3 gauge (#gaugeTypeMulti)
   const gaugeScriptMatch = html.match(
     /bindto\s*:\s*['"]#gaugeTypeMulti['"][\s\S]*?columns\s*:\s*(\[[\s\S]*?\])\s*,/i
   );
@@ -298,9 +294,13 @@ export default async function handler(req, res) {
     let dashboardHtml = await pageRes.text();
 
     // ------------------------------------------------------------------------
-    // STEP 3: Handle Contineo 2-Step Mobile Suffix Verification if Prompted
+    // STEP 3: Dynamically Parse & Submit Contineo 2-Step Verification Form
     // ------------------------------------------------------------------------
-    const is2FAPage = /enteredid|idType|Last\s*4\s*Digits|2-Step\s*Verification/i.test(dashboardHtml);
+    const is2FAPage =
+      /enteredid|idType|Last\s*4\s*Digits|2-Step\s*Verification|Verify\s*Mobile/i.test(
+        dashboardHtml
+      ) && !/gaugeTypeMulti/i.test(dashboardHtml);
+
     if (is2FAPage) {
       if (!last4Digits || String(last4Digits).trim().length !== 4) {
         return res.status(200).json({
@@ -310,24 +310,76 @@ export default async function handler(req, res) {
         });
       }
 
+      const digits = String(last4Digits).trim();
       const twoFaParams = new URLSearchParams();
-      const hiddenInputRegex = /<input[^>]+type=["']hidden["'][^>]*>/gi;
+
+      // Extract the specific <form> that contains the 2FA verification inputs
+      const forms = dashboardHtml.match(/<form[\s\S]*?<\/form>/gi) || [dashboardHtml];
+      const verifyForm =
+        forms.find((f) => /enteredid|idType|Last\s*4\s*Digits|2-Step|otp/i.test(f)) ||
+        forms[forms.length - 1];
+
+      // Extract form action URL if present
+      const actionMatch = verifyForm.match(/<form[^>]+action=["']([^"']+)["']/i);
+      let formActionUrl = actionMatch
+        ? actionMatch[1].replace(/&amp;/g, '&')
+        : `${BASE_URL}/index.php`;
+      if (!formActionUrl.startsWith('http')) {
+        formActionUrl = `${BASE_URL}/${formActionUrl.replace(/^\/+/, '')}`;
+      }
+
+      // Copy ALL hidden fields from the 2FA form verbatim
+      const hiddenRegex = /<input[^>]+type=["']hidden["'][^>]*>/gi;
       let hMatch;
-      while ((hMatch = hiddenInputRegex.exec(dashboardHtml)) !== null) {
+      while ((hMatch = hiddenRegex.exec(verifyForm)) !== null) {
         const tag = hMatch[0];
         const nameM = tag.match(/name=["']([^"']+)["']/i);
         const valM = tag.match(/value=["']([^"']*)["']/i);
-        if (nameM && nameM[1] !== 'enteredid') {
+        if (nameM) {
           twoFaParams.set(nameM[1], valM ? valM[1] : '');
         }
       }
 
-      twoFaParams.set('idType', String(verifyType || '1'));
-      twoFaParams.set('enteredid', String(last4Digits).trim());
-      if (!twoFaParams.has('option')) twoFaParams.set('option', 'com_user');
-      if (!twoFaParams.has('task')) twoFaParams.set('task', 'login');
+      // Copy <select> field name (e.g., idType)
+      const selectMatch = verifyForm.match(/<select[^>]+name=["']([^"']+)["']/i);
+      if (selectMatch) {
+        twoFaParams.set(selectMatch[1], String(verifyType || '1'));
+      } else {
+        twoFaParams.set('idType', String(verifyType || '1'));
+      }
 
-      const verifyRes = await fetch(`${BASE_URL}/index.php`, {
+      // Detect all visible text/number/password inputs inside the 2FA form
+      const textInputNames = [];
+      const textInputRegex = /<input[^>]*>/gi;
+      let tMatch;
+      while ((tMatch = textInputRegex.exec(verifyForm)) !== null) {
+        const tag = tMatch[0];
+        const typeM = tag.match(/type=["']([^"']+)["']/i);
+        const typeVal = (typeM ? typeM[1] : 'text').toLowerCase();
+        if (['text', 'tel', 'number', 'password'].includes(typeVal)) {
+          const nameM = tag.match(/name=["']([^"']+)["']/i);
+          if (nameM && nameM[1]) {
+            textInputNames.push(nameM[1]);
+          }
+        }
+      }
+
+      if (textInputNames.length === 4) {
+        // 4 separate single-digit boxes
+        textInputNames.forEach((fieldName, idx) => {
+          twoFaParams.set(fieldName, digits[idx] || '');
+        });
+      } else if (textInputNames.length > 0) {
+        textInputNames.forEach((fieldName) => {
+          twoFaParams.set(fieldName, digits);
+        });
+      }
+
+      // Ensure Contineo's standard 2FA parameters are always populated
+      twoFaParams.set('enteredid', digits);
+      if (!twoFaParams.has('option')) twoFaParams.set('option', 'com_user');
+
+      const verifyRes = await fetch(formActionUrl, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/x-www-form-urlencoded',
@@ -355,8 +407,10 @@ export default async function handler(req, res) {
       dashboardHtml = await finalDashRes.text();
     }
 
-    // Check if Contineo returned a login error banner
-    const systemMsgMatch = dashboardHtml.match(/<dd class=["']error message["'][^>]*>([\s\S]*?)<\/dd>/i);
+    // Check if Contineo returned any system alert / error message
+    const systemMsgMatch = dashboardHtml.match(
+      /<dd class=["'][^"']*message[^"']*["'][^>]*>([\s\S]*?)<\/dd>/i
+    );
     if (systemMsgMatch) {
       const msg = cleanHtmlText(systemMsgMatch[1]);
       if (msg) {
@@ -371,10 +425,12 @@ export default async function handler(req, res) {
     const profile = parseStudentProfileFromDashboard(dashboardHtml, usn);
 
     if (subjects.length === 0) {
+      const pageSnippet = cleanHtmlText(
+        dashboardHtml.replace(/<script[\s\S]*?<\/script>/gi, ' ').replace(/<style[\s\S]*?<\/style>/gi, ' ')
+      ).slice(0, 180);
       return res.status(401).json({
         ok: false,
-        error:
-          'Could not read attendance dashboard from parents.nie.ac.in. Double-check USN, DOB, and 4-digit mobile suffix.',
+        error: `NIE Portal Response: "${pageSnippet || 'Session redirected back to login'}"`,
       });
     }
 
