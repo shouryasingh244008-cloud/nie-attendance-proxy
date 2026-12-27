@@ -1,4 +1,5 @@
 // api/attendance.js — Vercel Serverless Function for parents.nie.ac.in
+// Includes exact profile/section parser AND exact attended/conducted counts from attendencelist
 
 function extractCookies(res) {
   if (typeof res.headers.getSetCookie === 'function') {
@@ -157,6 +158,63 @@ function parseExactAttendanceFromDashboard(html) {
   }
 
   return Array.from(subjectsByCode.values()).filter((s) => typeof s.percentage === 'number');
+}
+
+function parseDetailLinksFromDashboard(html) {
+  const links = new Map();
+  const hrefRegex = /href=["']([^"']*task=attendencelist[^"']*)["']/gi;
+  let m;
+  while ((m = hrefRegex.exec(html)) !== null) {
+    const rawHref = m[1].replace(/&amp;/gi, '&');
+    const url = rawHref.startsWith('http')
+      ? rawHref
+      : `https://parents.nie.ac.in/${rawHref.replace(/^\/+/, '')}`;
+    const codeMatch =
+      rawHref.match(/coursecode=([0-9A-Z]+)/i) ||
+      rawHref.match(/subject=([0-9A-Z]+)/i);
+    if (codeMatch) {
+      links.set(codeMatch[1].toUpperCase(), url);
+    } else {
+      links.set(url, url);
+    }
+  }
+  return links;
+}
+
+function parseExactCountsFromDetailPage(detailHtml) {
+  if (!detailHtml) return null;
+  const text = cleanHtmlText(detailHtml);
+
+  // Pattern 1: "Present : 28 Absent : 4" or "Classes Present: 28 ... Classes Held: 32"
+  const presentM = text.match(/(?:Present|Attended)\s*[:\-]?\s*(\d{1,3})/i);
+  const absentM = text.match(/Absent\s*[:\-]?\s*(\d{1,3})/i);
+  const conductedM = text.match(/(?:Total\s*Classes|Classes\s*Held|Conducted)\s*[:\-]?\s*(\d{1,3})/i);
+
+  if (presentM && conductedM) {
+    const attended = Number(presentM[1]);
+    const conducted = Number(conductedM[1]);
+    if (conducted >= attended && conducted > 0) {
+      return { attended, conducted };
+    }
+  }
+
+  if (presentM && absentM) {
+    const attended = Number(presentM[1]);
+    const absent = Number(absentM[1]);
+    const conducted = attended + absent;
+    if (conducted > 0) {
+      return { attended, conducted };
+    }
+  }
+
+  // Pattern 2: Count individual Present / Absent badges in the attendance log table
+  const pMatches = detailHtml.match(/\b(Present|P)\b/gi) || [];
+  const aMatches = detailHtml.match(/\b(Absent|A)\b/gi) || [];
+  if (pMatches.length + aMatches.length >= 2) {
+    return { attended: pMatches.length, conducted: pMatches.length + aMatches.length };
+  }
+
+  return null;
 }
 
 function parseContineoTimetable(ttHtml, validCodes) {
@@ -395,6 +453,34 @@ export default async function handler(req, res) {
       });
     }
 
+    // 4. Fetch EXACT attended & conducted counts from each subject's attendencelist page
+    try {
+      const detailLinks = parseDetailLinksFromDashboard(dashboardHtml);
+      await Promise.all(
+        subjects.map(async (subj) => {
+          const targetUrl = detailLinks.get(subj.code);
+          if (!targetUrl) return;
+          try {
+            const detailRes = await followRedirects(
+              targetUrl,
+              { method: 'GET', headers: { 'User-Agent': UA } },
+              cookies
+            );
+            const exact = parseExactCountsFromDetailPage(detailRes.html);
+            if (exact) {
+              subj.attended = exact.attended;
+              subj.conducted = exact.conducted;
+            }
+          } catch (_) {
+            // Keep null only if this individual subject detail page fails
+          }
+        })
+      );
+    } catch (_) {
+      // Non-fatal fallback
+    }
+
+    // 5. Auto-scan Contineo timetable
     let timetable = null;
     try {
       const ttStep = await followRedirects(
