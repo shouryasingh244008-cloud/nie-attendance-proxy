@@ -471,12 +471,16 @@ export default async function handler(req, res) {
     }
 
     // 4. Fetch EXACT attended & conducted counts from each subject's attendencelist page
+    const debug = [];
     try {
       const detailLinks = parseDetailLinksFromDashboard(dashboardHtml);
       await Promise.all(
         subjects.map(async (subj) => {
           const targetUrl = detailLinks.get(subj.code);
-          if (!targetUrl) return;
+          if (!targetUrl) {
+            debug.push({ code: subj.code, reason: 'NO_LINK_IN_MAP' });
+            return;
+          }
           try {
             const detailRes = await followRedirects(
               targetUrl,
@@ -490,14 +494,18 @@ export default async function handler(req, res) {
               if (typeof exact.stillToGo === 'number') {
                 subj.stillToGo = exact.stillToGo;
               }
+              debug.push({ code: subj.code, ok: true, exact });
+            } else {
+              const snippet = cleanHtmlText(detailRes.html).slice(0, 180);
+              debug.push({ code: subj.code, reason: 'PARSE_NULL', snippet });
             }
-          } catch (_) {
-            // Keep null only if this individual subject detail page fails
+          } catch (e) {
+            debug.push({ code: subj.code, reason: 'FETCH_ERROR', err: e.message });
           }
         })
       );
-    } catch (_) {
-      // Non-fatal fallback
+    } catch (e) {
+      debug.push({ reason: 'OUTER_ERROR', err: e.message });
     }
 
     // 5. Auto-scan Contineo timetable
@@ -524,6 +532,7 @@ export default async function handler(req, res) {
       profile,
       subjects,
       timetable,
+      debug,
     });
   } catch (err) {
     return res.status(500).json({
