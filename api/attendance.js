@@ -213,28 +213,41 @@ function parseExactCountsFromDetailPage(detailHtml) {
   if (!detailHtml) return null;
   const text = cleanHtmlText(detailHtml);
 
-  // Exact Contineo format: "PRESENT[32] ABSENT [4] STILL TO GO [11]"
-  const bracketPresentM = text.match(/PRESENT\s*\[\s*(\d+)\s*\]/i);
-  const bracketAbsentM = text.match(/ABSENT\s*\[\s*(\d+)\s*\]/i);
-  const bracketStillToGoM = text.match(/STILL\s*TO\s*GO\s*\[\s*(\d+)\s*\]/i);
+  // Exact Contineo format: "Present[32] Absent [4] Still to go [11]"
+  // Handles empty brackets like "Absent []" or "Present[]" as 0
+  const bracketPresentM = text.match(/Present\s*\[\s*(\d{0,3})\s*\]/i);
+  const bracketAbsentM = text.match(/Absent\s*\[\s*(\d{0,3})\s*\]/i);
+  const bracketStillToGoM = text.match(/Still\s*to\s*go\s*\[\s*(\d{0,3})\s*\]/i);
 
   if (bracketPresentM && bracketAbsentM) {
-    const attended = Number(bracketPresentM[1]);
-    const absent = Number(bracketAbsentM[1]);
+    const attended = bracketPresentM[1] === '' ? 0 : Number(bracketPresentM[1]);
+    const absent = bracketAbsentM[1] === '' ? 0 : Number(bracketAbsentM[1]);
     const conducted = attended + absent;
-    const stillToGo = bracketStillToGoM ? Number(bracketStillToGoM[1]) : null;
-    if (conducted >= 0) {
-      return { attended, conducted, stillToGo };
-    }
+    const stillToGo =
+      bracketStillToGoM && bracketStillToGoM[1] !== ''
+        ? Number(bracketStillToGoM[1])
+        : null;
+    return { attended, conducted, stillToGo };
   }
 
-  // Exact table cell count fallback: ONLY count <td>Present</td> and <td>Absent</td> cells
+  // Fallback: "Present CLASSES 32" + "Absent CLASSES 4"
+  const pClassesM = text.match(/Present\s+CLASSES\s*(\d{1,3})/i);
+  const aClassesM = text.match(/Absent\s+CLASSES\s*(\d{1,3})/i);
+  if (pClassesM && aClassesM) {
+    const attended = Number(pClassesM[1]);
+    const absent = Number(aClassesM[1]);
+    return { attended, conducted: attended + absent };
+  }
+
+  // Only count <td>Present</td> / <td>Absent</td> if there are fewer than 20 rows
+  // (20 rows = Contineo pagination cap, so never return a fake 20-class total)
   const pCells = detailHtml.match(/<td[^>]*>\s*Present\s*<\/td>/gi) || [];
   const aCells = detailHtml.match(/<td[^>]*>\s*Absent\s*<\/td>/gi) || [];
-  if (pCells.length + aCells.length > 0) {
+  const totalCells = pCells.length + aCells.length;
+  if (totalCells > 0 && totalCells < 20) {
     return {
       attended: pCells.length,
-      conducted: pCells.length + aCells.length,
+      conducted: totalCells,
     };
   }
 
