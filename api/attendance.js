@@ -162,22 +162,35 @@ function parseExactAttendanceFromDashboard(html) {
 
 function parseDetailLinksFromDashboard(html) {
   const links = new Map();
-  const hrefRegex = /href=["']([^"']*task=attendencelist[^"']*)["']/gi;
-  let m;
-  while ((m = hrefRegex.exec(html)) !== null) {
-    const rawHref = m[1].replace(/&amp;/gi, '&');
+
+  // Primary: match each <tr> row so we pair the exact Course Code (cells[0]) with its task=attendencelist link
+  const rowRegex = /<tr[^>]*>([\s\S]*?)<\/tr>/gi;
+  let rowMatch;
+  while ((rowMatch = rowRegex.exec(html)) !== null) {
+    const rowHtml = rowMatch[1];
+    const hrefMatch = rowHtml.match(/href=["']([^"']*task=attendencelist[^"']*)["']/i);
+    if (!hrefMatch) continue;
+
+    const rawHref = hrefMatch[1].replace(/&amp;/gi, '&');
     const url = rawHref.startsWith('http')
       ? rawHref
       : `https://parents.nie.ac.in/${rawHref.replace(/^\/+/, '')}`;
-    const codeMatch =
-      rawHref.match(/coursecode=([0-9A-Z]+)/i) ||
-      rawHref.match(/subject=([0-9A-Z]+)/i);
-    if (codeMatch) {
-      links.set(codeMatch[1].toUpperCase(), url);
-    } else {
-      links.set(url, url);
+
+    const cellMatch = rowHtml.match(/<t[dh][^>]*>([\s\S]*?)<\/t[dh]>/i);
+    if (cellMatch) {
+      const codeCandidate = cleanHtmlText(cellMatch[1]).toUpperCase();
+      if (/^[0-9A-Z]{6,12}$/.test(codeCandidate) && /\d/.test(codeCandidate)) {
+        links.set(codeCandidate, url);
+        continue;
+      }
+    }
+
+    const idMatch = rawHref.match(/courseId=(\d+)/i);
+    if (idMatch) {
+      links.set(`ID_${idMatch[1]}`, url);
     }
   }
+
   return links;
 }
 
