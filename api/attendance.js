@@ -162,9 +162,8 @@ function parseExactAttendanceFromDashboard(html) {
 
 function parseDetailLinksFromDashboard(html) {
   const links = new Map();
-  const orderedUrls = [];
 
-  // Primary: match each <tr> row so we pair the exact Course Code (cells[0]) with its task=attendencelist link
+  // Match each <tr> row and pair ANY course code in that row with its exact task=attendencelist link
   const rowRegex = /<tr[^>]*>([\s\S]*?)<\/tr>/gi;
   let rowMatch;
   while ((rowMatch = rowRegex.exec(html)) !== null) {
@@ -176,37 +175,16 @@ function parseDetailLinksFromDashboard(html) {
     const url = rawHref.startsWith('http')
       ? rawHref
       : `https://parents.nie.ac.in/${rawHref.replace(/^\/+/, '')}`;
-    orderedUrls.push(url);
 
-    const cellMatch = rowHtml.match(/<t[dh][^>]*>([\s\S]*?)<\/t[dh]>/i);
-    if (cellMatch) {
-      const codeCandidate = cleanHtmlText(cellMatch[1]).toUpperCase();
-      if (/^[0-9A-Z]{6,12}$/.test(codeCandidate) && /\d/.test(codeCandidate)) {
-        links.set(codeCandidate, url);
-        continue;
-      }
-    }
-
-    const idMatch = rawHref.match(/courseId=(\d+)/i);
-    if (idMatch) {
-      links.set(`ID_${idMatch[1]}`, url);
+    // Extract the exact course code from the row text (first alphanumeric token with digits)
+    const rowText = cleanHtmlText(rowHtml).toUpperCase();
+    const codeMatch = rowText.match(/\b([0-9][0-9A-Z]{5,11})\b/);
+    if (codeMatch) {
+      links.set(codeMatch[1], url);
     }
   }
 
-  // Fallback: collect any attendencelist links outside <tr> rows as well
-  if (orderedUrls.length === 0) {
-    const hrefRegex = /href=["']([^"']*task=attendencelist[^"']*)["']/gi;
-    let m;
-    while ((m = hrefRegex.exec(html)) !== null) {
-      const rawHref = m[1].replace(/&amp;/gi, '&');
-      const url = rawHref.startsWith('http')
-        ? rawHref
-        : `https://parents.nie.ac.in/${rawHref.replace(/^\/+/, '')}`;
-      orderedUrls.push(url);
-    }
-  }
-
-  return { links, orderedUrls };
+  return links;
 }
 
 function parseExactCountsFromDetailPage(detailHtml) {
@@ -492,10 +470,10 @@ export default async function handler(req, res) {
 
     // 4. Fetch EXACT attended & conducted counts from each subject's attendencelist page
     try {
-      const { links: detailLinks, orderedUrls } = parseDetailLinksFromDashboard(dashboardHtml);
+      const detailLinks = parseDetailLinksFromDashboard(dashboardHtml);
       await Promise.all(
-        subjects.map(async (subj, idx) => {
-          const targetUrl = detailLinks.get(subj.code) || orderedUrls[idx];
+        subjects.map(async (subj) => {
+          const targetUrl = detailLinks.get(subj.code);
           if (!targetUrl) return;
           try {
             const detailRes = await followRedirects(
