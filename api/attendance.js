@@ -54,13 +54,6 @@ function cleanHtmlText(str) {
     .trim();
 }
 
-function resolvePortalUrl(rawUrl, baseUrl = 'https://parents.nie.ac.in') {
-  const cleaned = String(rawUrl || '').replace(/&amp;/gi, '&').trim();
-  if (!cleaned) return null;
-  if (/^https?:\/\//i.test(cleaned)) return cleaned;
-  return `${baseUrl}/${cleaned.replace(/^\/+/, '')}`;
-}
-
 function parseStudentProfileFromDashboard(html, usn) {
   const lines = html
     .replace(/<script[\s\S]*?<\/script>/gi, '\n')
@@ -157,34 +150,26 @@ function parseExactAttendanceFromDashboard(html) {
       subjectsByCode.get(code).percentage = pct;
     } else {
       subjectsByCode.set(code, {
-        code,
-        name: code,
-        percentage: pct,
-        attended: null,
-        conducted: null,
-      });
-    }
-  }
-
-  return Array.from(subjectsByCode.values()).filter((s) => typeof s.percentage === 'number');
-}
-
 function parseDetailLinksFromDashboard(html, knownCodes = []) {
   const links = new Map();
   const knownSet = new Set(knownCodes.map((c) => String(c).toUpperCase()));
 
+  // Match each <tr> row and pair ANY course code in that row with its exact task=attendencelist link
   const rowRegex = /<tr[^>]*>([\s\S]*?)<\/tr>/gi;
   let rowMatch;
   while ((rowMatch = rowRegex.exec(html)) !== null) {
     const rowHtml = rowMatch[1];
-    const linkMatch =
+    const hrefMatch =
       rowHtml.match(/(?:href|data-url)=["']([^"']*task=attendencelist[^"']*)["']/i) ||
       rowHtml.match(/['"]([^'"]*task=attendencelist[^'"]*)['"]/i);
-    if (!linkMatch) continue;
+    if (!hrefMatch) continue;
 
-    const url = resolvePortalUrl(linkMatch[1]);
-    if (!url) continue;
+    const rawHref = hrefMatch[1].replace(/&amp;/gi, '&');
+    const url = rawHref.startsWith('http')
+      ? rawHref
+      : `https://parents.nie.ac.in/${rawHref.replace(/^\/+/, '')}`;
 
+    // Prefer exact match against known course codes from the dashboard
     const rowText = cleanHtmlText(rowHtml).toUpperCase();
     const tokens = rowText.match(/\b[0-9A-Z]{5,14}\b/g) || [];
     const matchedKnown = tokens.find((t) => knownSet.has(t));
@@ -202,7 +187,7 @@ function parseDetailLinksFromDashboard(html, knownCodes = []) {
 function parseExactCountsFromDetailPage(detailHtml) {
   if (!detailHtml) return null;
 
-  // Reject login/2FA pages that do not actually contain attendance summary brackets
+  // Reject login/2FA pages that do not contain attendance summary brackets
   if (/username|passwd|loginOtp|enteredid/i.test(detailHtml) && !/Present\s*\[/i.test(detailHtml)) {
     return null;
   }
@@ -227,15 +212,16 @@ function parseExactCountsFromDetailPage(detailHtml) {
   }
 
   // Fallback: "Present CLASSES 32" + "Absent CLASSES 4"
-  const pClassesM = text.match(/Present\s*(?:CLASSES)?\s*[:\-]?\s*(\d{1,3})/i);
-  const aClassesM = text.match(/Absent\s*(?:CLASSES)?\s*[:\-]?\s*(\d{1,3})/i);
+  const pClassesM = text.match(/Present\s+CLASSES\s*(\d{1,3})/i);
+  const aClassesM = text.match(/Absent\s+CLASSES\s*(\d{1,3})/i);
   if (pClassesM && aClassesM) {
     const attended = Number(pClassesM[1]);
     const absent = Number(aClassesM[1]);
     return { attended, conducted: attended + absent };
   }
 
-  // Only count <td>Present</td> / <td>Absent</td> if strictly below the 20-row pagination cap
+  // Only count <td>Present</td> / <td>Absent</td> if there are fewer than 20 rows
+  // (20 rows = Contineo pagination cap, so never return a fake 20-class total)
   const pCells = detailHtml.match(/<td[^>]*>\s*Present\s*<\/td>/gi) || [];
   const aCells = detailHtml.match(/<td[^>]*>\s*Absent\s*<\/td>/gi) || [];
   const totalCells = pCells.length + aCells.length;
@@ -309,7 +295,9 @@ async function followRedirects(url, initialOptions, cookies) {
     if ([301, 302, 303, 307, 308].includes(lastRes.status)) {
       const loc = lastRes.headers.get('location');
       if (!loc) break;
-      currentUrl = resolvePortalUrl(loc) || currentUrl;
+      currentUrl = loc.startsWith('http')
+        ? loc
+        : `https://parents.nie.ac.in/${loc.replace(/^\/+/, '')}`;
       currentOptions = {
         method: 'GET',
         headers: {
@@ -481,62 +469,62 @@ export default async function handler(req, res) {
         dashboardHtml.match(/<dd[^>]*class=["'][^"']*error[^"']*["'][^>]*>([\s\S]*?)<\/dd>/i);
       const alertText = alertMatch ? cleanHtmlText(alertMatch[1]) : '';
       return res.status(401).json({
-        ok: false,
-        error: alertText
-          ? `NIE Portal Message: ${alertText}`
-          : 'Could not read attendance dashboard from parents.nie.ac.in. Double-check USN, DOB, and 4-digit mobile suffix.',
-      });
-    }
-
-    // 4. Fetch EXACT attended & conducted counts from each subject's attendencelist page
+    // 4. Fetch EXACT attended & conducted counts sequentially (matches working browser session)
     const debug = [];
     try {
       const detailLinks = parseDetailLinksFromDashboard(
         dashboardHtml,
         subjects.map((s) => s.code)
       );
-      await Promise.all(
-        subjects.map(async (subj) => {
-          const targetUrl = detailLinks.get(subj.code);
-          if (!targetUrl) {
-            debug.push({ code: subj.code, reason: 'NO_LINK_IN_MAP' });
-            return;
-          }
-          try {
-            const detailRes = await followRedirects(
-              targetUrl,
-              { method: 'GET', headers: { 'User-Agent': UA } },
-              cookies
-            );
-            const exact = parseExactCountsFromDetailPage(detailRes.html);
-            if (exact) {
-              subj.attended = exact.attended;
-              subj.conducted = exact.conducted;
-              if (typeof exact.stillToGo === 'number') {
-                subj.stillToGo = exact.stillToGo;
-              }
-              debug.push({
-                code: subj.code,
-                ok: true,
-                status: detailRes.status,
-                finalUrl: detailRes.finalUrl,
-                exact,
-              });
-            } else {
-              const snippet = cleanHtmlText(detailRes.html).slice(0, 180);
-              debug.push({
-                code: subj.code,
-                reason: 'PARSE_NULL',
-                status: detailRes.status,
-                finalUrl: detailRes.finalUrl,
-                snippet,
-              });
+      const dashReferer = `${BASE_URL}/index.php?option=com_studentdashboard&controller=studentdashboard&task=dashboard`;
+
+      for (const subj of subjects) {
+        const targetUrl = detailLinks.get(subj.code);
+        if (!targetUrl) {
+          debug.push({ code: subj.code, reason: 'NO_LINK_IN_MAP' });
+          continue;
+        }
+        try {
+          const detailRes = await followRedirects(
+            targetUrl,
+            {
+              method: 'GET',
+              headers: {
+                'User-Agent': UA,
+                Referer: dashReferer,
+              },
+            },
+            cookies
+          );
+          cookies = detailRes.cookies || cookies;
+          const exact = parseExactCountsFromDetailPage(detailRes.html);
+          if (exact) {
+            subj.attended = exact.attended;
+            subj.conducted = exact.conducted;
+            if (typeof exact.stillToGo === 'number') {
+              subj.stillToGo = exact.stillToGo;
             }
-          } catch (e) {
-            debug.push({ code: subj.code, reason: 'FETCH_ERROR', targetUrl, err: e.message });
+            debug.push({
+              code: subj.code,
+              ok: true,
+              status: detailRes.status,
+              finalUrl: detailRes.finalUrl,
+              exact,
+            });
+          } else {
+            const snippet = cleanHtmlText(detailRes.html).slice(0, 180);
+            debug.push({
+              code: subj.code,
+              reason: 'PARSE_NULL',
+              status: detailRes.status,
+              finalUrl: detailRes.finalUrl,
+              snippet,
+            });
           }
-        })
-      );
+        } catch (e) {
+          debug.push({ code: subj.code, reason: 'FETCH_ERROR', err: e.message });
+        }
+      }
     } catch (e) {
       debug.push({ reason: 'OUTER_ERROR', err: e.message });
     }
