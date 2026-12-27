@@ -162,6 +162,7 @@ function parseExactAttendanceFromDashboard(html) {
 
 function parseDetailLinksFromDashboard(html) {
   const links = new Map();
+  const orderedUrls = [];
 
   // Primary: match each <tr> row so we pair the exact Course Code (cells[0]) with its task=attendencelist link
   const rowRegex = /<tr[^>]*>([\s\S]*?)<\/tr>/gi;
@@ -175,6 +176,7 @@ function parseDetailLinksFromDashboard(html) {
     const url = rawHref.startsWith('http')
       ? rawHref
       : `https://parents.nie.ac.in/${rawHref.replace(/^\/+/, '')}`;
+    orderedUrls.push(url);
 
     const cellMatch = rowHtml.match(/<t[dh][^>]*>([\s\S]*?)<\/t[dh]>/i);
     if (cellMatch) {
@@ -191,6 +193,29 @@ function parseDetailLinksFromDashboard(html) {
     }
   }
 
+  // Fallback: collect any attendencelist links outside <tr> rows as well
+  if (orderedUrls.length === 0) {
+    const hrefRegex = /href=["']([^"']*task=attendencelist[^"']*)["']/gi;
+    let m;
+    while ((m = hrefRegex.exec(html)) !== null) {
+      const rawHref = m[1].replace(/&amp;/gi, '&');
+      const url = rawHref.startsWith('http')
+        ? rawHref
+        : `https://parents.nie.ac.in/${rawHref.replace(/^\/+/, '')}`;
+      orderedUrls.push(url);
+    }
+  }
+
+  return { links, orderedUrls };
+}
+    }
+
+    const idMatch = rawHref.match(/courseId=(\d+)/i);
+    if (idMatch) {
+      links.set(`ID_${idMatch[1]}`, url);
+    }
+  }
+
   return links;
 }
 
@@ -198,7 +223,22 @@ function parseExactCountsFromDetailPage(detailHtml) {
   if (!detailHtml) return null;
   const text = cleanHtmlText(detailHtml);
 
-  // Pattern 1: "Present : 28 Absent : 4" or "Classes Present: 28 ... Classes Held: 32"
+  // Exact Contineo format: "PRESENT[32] ABSENT [4] STILL TO GO [11]"
+  const bracketPresentM = text.match(/PRESENT\s*\[\s*(\d+)\s*\]/i);
+  const bracketAbsentM = text.match(/ABSENT\s*\[\s*(\d+)\s*\]/i);
+  const bracketStillToGoM = text.match(/STILL\s*TO\s*GO\s*\[\s*(\d+)\s*\]/i);
+
+  if (bracketPresentM && bracketAbsentM) {
+    const attended = Number(bracketPresentM[1]);
+    const absent = Number(bracketAbsentM[1]);
+    const conducted = attended + absent;
+    const stillToGo = bracketStillToGoM ? Number(bracketStillToGoM[1]) : null;
+    if (conducted >= 0) {
+      return { attended, conducted, stillToGo };
+    }
+  }
+
+  // Fallback Pattern 1: "Present : 28 Absent : 4" or "Classes Present: 28 ... Classes Held: 32"
   const presentM = text.match(/(?:Present|Attended)\s*[:\-]?\s*(\d{1,3})/i);
   const absentM = text.match(/Absent\s*[:\-]?\s*(\d{1,3})/i);
   const conductedM = text.match(/(?:Total\s*Classes|Classes\s*Held|Conducted)\s*[:\-]?\s*(\d{1,3})/i);
@@ -468,10 +508,10 @@ export default async function handler(req, res) {
 
     // 4. Fetch EXACT attended & conducted counts from each subject's attendencelist page
     try {
-      const detailLinks = parseDetailLinksFromDashboard(dashboardHtml);
+      const { links: detailLinks, orderedUrls } = parseDetailLinksFromDashboard(dashboardHtml);
       await Promise.all(
-        subjects.map(async (subj) => {
-          const targetUrl = detailLinks.get(subj.code);
+        subjects.map(async (subj, idx) => {
+          const targetUrl = detailLinks.get(subj.code) || orderedUrls[idx];
           if (!targetUrl) return;
           try {
             const detailRes = await followRedirects(
@@ -483,6 +523,9 @@ export default async function handler(req, res) {
             if (exact) {
               subj.attended = exact.attended;
               subj.conducted = exact.conducted;
+              if (typeof exact.stillToGo === 'number') {
+                subj.stillToGo = exact.stillToGo;
+              }
             }
           } catch (_) {
             // Keep null only if this individual subject detail page fails
