@@ -54,6 +54,13 @@ function cleanHtmlText(str) {
     .trim();
 }
 
+function resolvePortalUrl(rawUrl, baseUrl = 'https://parents.nie.ac.in') {
+  const cleaned = String(rawUrl || '').replace(/&amp;/gi, '&').trim();
+  if (!cleaned) return null;
+  if (/^https?:\/\//i.test(cleaned)) return cleaned;
+  return `${baseUrl}/${cleaned.replace(/^\/+/, '')}`;
+}
+
 function parseStudentProfileFromDashboard(html, usn) {
   const lines = html
     .replace(/<script[\s\S]*?<\/script>/gi, '\n')
@@ -162,382 +169,31 @@ function parseExactAttendanceFromDashboard(html) {
   return Array.from(subjectsByCode.values()).filter((s) => typeof s.percentage === 'number');
 }
 
-function parseDetailLinksFromDashboard(html) {
+function parseDetailLinksFromDashboard(html, knownCodes = []) {
   const links = new Map();
+  const knownSet = new Set(knownCodes.map((c) => String(c).toUpperCase()));
 
-  // Match each <tr> row and pair ANY course code in that row with its exact task=attendencelist link
   const rowRegex = /<tr[^>]*>([\s\S]*?)<\/tr>/gi;
   let rowMatch;
   while ((rowMatch = rowRegex.exec(html)) !== null) {
     const rowHtml = rowMatch[1];
-    const hrefMatch = rowHtml.match(/href=["']([^"']*task=attendencelist[^"']*)["']/i);
-    if (!hrefMatch) continue;
+    const linkMatch =
+      rowHtml.match(/(?:href|data-url)=["']([^"']*task=attendencelist[^"']*)["']/i) ||
+      rowHtml.match(/['"]([^'"]*task=attendencelist[^'"]*)['"]/i);
+    if (!linkMatch) continue;
 
-    const rawHref = hrefMatch[1].replace(/&amp;/gi, '&');
-    const url = rawHref.startsWith('http')
-      ? rawHref
-      : `https://parents.nie.ac.in/${rawHref.replace(/^\/+/, '')}`;
+    const url = resolvePortalUrl(linkMatch[1]);
+    if (!url) continue;
 
-    // Extract the exact course code from the row text (first alphanumeric token with digits)
     const rowText = cleanHtmlText(rowHtml).toUpperCase();
-    const codeMatch = rowText.match(/\b([0-9][0-9A-Z]{5,11})\b/);
-    if (codeMatch) {
-      links.set(codeMatch[1], url);
+    const tokens = rowText.match(/\b[0-9A-Z]{5,14}\b/g) || [];
+    const matchedKnown = tokens.find((t) => knownSet.has(t));
+    const fallbackCode = tokens.find((t) => /\d/.test(t) && /[A-Z]/.test(t) && t.length >= 6);
+    const code = matchedKnown || fallbackCode;
+
+    if (code && !links.has(code)) {
+      links.set(code, url);
     }
   }
 
   return links;
-}
-
-function parseExactCountsFromDetailPage(detailHtml) {
-  if (!detailHtml) return null;
-  const text = cleanHtmlText(detailHtml);
-
-  // Exact Contineo format: "Present[32] Absent [4] Still to go [11]"
-  // Handles empty brackets like "Absent []" or "Present[]" as 0
-  const bracketPresentM = text.match(/Present\s*\[\s*(\d{0,3})\s*\]/i);
-  const bracketAbsentM = text.match(/Absent\s*\[\s*(\d{0,3})\s*\]/i);
-  const bracketStillToGoM = text.match(/Still\s*to\s*go\s*\[\s*(\d{0,3})\s*\]/i);
-
-  if (bracketPresentM && bracketAbsentM) {
-    const attended = bracketPresentM[1] === '' ? 0 : Number(bracketPresentM[1]);
-    const absent = bracketAbsentM[1] === '' ? 0 : Number(bracketAbsentM[1]);
-    const conducted = attended + absent;
-    const stillToGo =
-      bracketStillToGoM && bracketStillToGoM[1] !== ''
-        ? Number(bracketStillToGoM[1])
-        : null;
-    return { attended, conducted, stillToGo };
-  }
-
-  // Fallback: "Present CLASSES 32" + "Absent CLASSES 4"
-  const pClassesM = text.match(/Present\s+CLASSES\s*(\d{1,3})/i);
-  const aClassesM = text.match(/Absent\s+CLASSES\s*(\d{1,3})/i);
-  if (pClassesM && aClassesM) {
-    const attended = Number(pClassesM[1]);
-    const absent = Number(aClassesM[1]);
-    return { attended, conducted: attended + absent };
-  }
-
-  // Only count <td>Present</td> / <td>Absent</td> if there are fewer than 20 rows
-  // (20 rows = Contineo pagination cap, so never return a fake 20-class total)
-  const pCells = detailHtml.match(/<td[^>]*>\s*Present\s*<\/td>/gi) || [];
-  const aCells = detailHtml.match(/<td[^>]*>\s*Absent\s*<\/td>/gi) || [];
-  const totalCells = pCells.length + aCells.length;
-  if (totalCells > 0 && totalCells < 20) {
-    return {
-      attended: pCells.length,
-      conducted: totalCells,
-    };
-  }
-
-  return null;
-}
-
-function parseContineoTimetable(ttHtml, validCodes) {
-  if (!ttHtml || !validCodes || validCodes.length === 0) return null;
-  const days = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
-  const grid = {
-    Monday: [null, null, null, null, null, null],
-    Tuesday: [null, null, null, null, null, null],
-    Wednesday: [null, null, null, null, null, null],
-    Thursday: [null, null, null, null, null, null],
-    Friday: [null, null, null, null, null, null],
-    Saturday: [null, null, null, null, null, null],
-  };
-
-  let matchedAny = false;
-  const rowRegex = /<tr[^>]*>([\s\S]*?)<\/tr>/gi;
-  let rMatch;
-  while ((rMatch = rowRegex.exec(ttHtml)) !== null) {
-    const rowText = cleanHtmlText(rMatch[1]);
-    const dayFound = days.find((d) => new RegExp(`^${d}|\\b${d}\\b`, 'i').test(rowText));
-    if (!dayFound) continue;
-
-    const cells = [];
-    const cellRegex = /<t[dh][^>]*>([\s\S]*?)<\/t[dh]>/gi;
-    let cMatch;
-    while ((cMatch = cellRegex.exec(rMatch[1])) !== null) {
-      cells.push(cleanHtmlText(cMatch[1]).toUpperCase());
-    }
-
-    let slotIdx = 0;
-    for (let i = 1; i < cells.length && slotIdx < 6; i += 1) {
-      const foundCode = validCodes.find((code) => cells[i].includes(code));
-      if (foundCode) {
-        grid[dayFound][slotIdx] = foundCode;
-        matchedAny = true;
-      }
-      slotIdx += 1;
-    }
-  }
-
-  return matchedAny ? grid : null;
-}
-
-async function followRedirects(url, initialOptions, cookies) {
-  let currentUrl = url;
-  let currentOptions = { ...initialOptions, redirect: 'manual' };
-  let activeCookies = cookies;
-  let lastRes = null;
-
-  for (let hop = 0; hop < 6; hop += 1) {
-    lastRes = await fetch(currentUrl, {
-      ...currentOptions,
-      headers: {
-        ...(currentOptions.headers || {}),
-        Cookie: activeCookies,
-      },
-    });
-    activeCookies = mergeCookies(activeCookies, extractCookies(lastRes));
-
-    if ([301, 302, 303, 307, 308].includes(lastRes.status)) {
-      const loc = lastRes.headers.get('location');
-      if (!loc) break;
-      currentUrl = loc.startsWith('http')
-        ? loc
-        : `https://parents.nie.ac.in/${loc.replace(/^\/+/, '')}`;
-      currentOptions = {
-        method: 'GET',
-        headers: {
-          'User-Agent': initialOptions.headers['User-Agent'],
-          Referer: currentUrl,
-        },
-      };
-    } else {
-      break;
-    }
-  }
-
-  const html = lastRes ? await lastRes.text() : '';
-  return { html, cookies: activeCookies, finalUrl: currentUrl };
-}
-
-export default async function handler(req, res) {
-  res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
-
-  if (req.method === 'OPTIONS') return res.status(200).end();
-  if (req.method !== 'POST') return res.status(405).json({ ok: false, error: 'Method not allowed' });
-
-  const { usn, dd, mm, yyyy, verifyType, last4Digits } = req.body || {};
-  if (!usn || !dd || !mm || !yyyy) {
-    return res.status(400).json({
-      ok: false,
-      error: 'USN and complete Date of Birth (DD, MM, YYYY) are required.',
-    });
-  }
-
-  const BASE_URL = 'https://parents.nie.ac.in';
-  const UA =
-    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
-
-  try {
-    // 1. GET login page & CSRF token
-    const initRes = await fetch(`${BASE_URL}/index.php`, {
-      method: 'GET',
-      headers: { 'User-Agent': UA },
-    });
-    let cookies = extractCookies(initRes);
-    const initHtml = await initRes.text();
-
-    const tokenMatch = initHtml.match(
-      /<input[^>]+type=["']hidden["'][^>]+name=["']([a-f0-9]{32})["'][^>]+value=["']1["']/i
-    );
-    const csrfTokenName = tokenMatch ? tokenMatch[1] : null;
-
-    const cleanDD = String(dd).padStart(2, '0');
-    const cleanMM = String(mm).padStart(2, '0');
-    const cleanYYYY = String(yyyy);
-    const dobFormatted = `${cleanYYYY}-${cleanMM}-${cleanDD}`;
-    const encodedPasswd = encodeContineoDOB(dobFormatted);
-
-    // 2. POST Step 1 login (follow redirects cleanly while keeping cookies)
-    const formParams = new URLSearchParams();
-    formParams.append('username', usn.trim().toUpperCase());
-    formParams.append('dd', cleanDD);
-    formParams.append('mm', cleanMM);
-    formParams.append('yyyy', cleanYYYY);
-    formParams.append('passwd', encodedPasswd);
-    formParams.append('remember', 'No');
-    formParams.append('option', 'com_user');
-    formParams.append('task', 'loginOtp');
-    formParams.append('return', 'aW5kZXgucGhw');
-    formParams.append('token', '');
-    if (csrfTokenName) {
-      formParams.append(csrfTokenName, '1');
-    }
-
-    const step1 = await followRedirects(
-      `${BASE_URL}/index.php`,
-      {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/x-www-form-urlencoded',
-          'User-Agent': UA,
-          Referer: `${BASE_URL}/index.php`,
-        },
-        body: formParams.toString(),
-      },
-      cookies
-    );
-    cookies = step1.cookies;
-    let dashboardHtml = step1.html;
-
-    // 3. POST Step 2 Verification (if 2FA form is shown)
-    if (/enteredid|idType/i.test(dashboardHtml)) {
-      if (!last4Digits || String(last4Digits).trim().length !== 4) {
-        return res.status(200).json({
-          ok: false,
-          requires2FA: true,
-          error: 'Contineo requires 2-Step Verification (last 4 digits of registered mobile).',
-        });
-      }
-
-      const digits = String(last4Digits).trim();
-      const twoFaParams = new URLSearchParams();
-
-      const forms = dashboardHtml.match(/<form[\s\S]*?<\/form>/gi) || [dashboardHtml];
-      const verifyForm =
-        forms.find((f) => /enteredid|idType/i.test(f)) || forms[forms.length - 1];
-
-      const hiddenRegex = /<input[^>]+type=["']hidden["'][^>]*>/gi;
-      let hMatch;
-      while ((hMatch = hiddenRegex.exec(verifyForm)) !== null) {
-        const tag = hMatch[0];
-        const nameM = tag.match(/name=["']([^"']+)["']/i);
-        const valM = tag.match(/value=["']([^"']*)["']/i);
-        if (nameM) {
-          twoFaParams.set(nameM[1], valM ? valM[1] : '');
-        }
-      }
-
-      twoFaParams.set('idType', String(verifyType || '1'));
-      twoFaParams.set('enteredid', digits);
-      twoFaParams.set('option', 'com_user');
-      twoFaParams.set('task', 'login');
-      twoFaParams.set('action', 'result_form');
-
-      const step2 = await followRedirects(
-        `${BASE_URL}/index.php`,
-        {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/x-www-form-urlencoded',
-            'User-Agent': UA,
-            Referer: step1.finalUrl || `${BASE_URL}/index.php`,
-          },
-          body: twoFaParams.toString(),
-        },
-        cookies
-      );
-      cookies = step2.cookies;
-      dashboardHtml = step2.html;
-    }
-
-    let subjects = parseExactAttendanceFromDashboard(dashboardHtml);
-
-    // Fallback explicit dashboard GET if POST landed on home wrapper
-    if (subjects.length === 0) {
-      const explicitDash = await followRedirects(
-        `${BASE_URL}/index.php?option=com_studentdashboard&controller=studentdashboard&task=dashboard`,
-        {
-          method: 'GET',
-          headers: { 'User-Agent': UA },
-        },
-        cookies
-      );
-      cookies = explicitDash.cookies;
-      if (parseExactAttendanceFromDashboard(explicitDash.html).length > 0) {
-        dashboardHtml = explicitDash.html;
-        subjects = parseExactAttendanceFromDashboard(dashboardHtml);
-      }
-    }
-
-    const profile = parseStudentProfileFromDashboard(dashboardHtml, usn);
-
-    if (subjects.length === 0) {
-      const alertMatch =
-        dashboardHtml.match(/<div[^>]*class=["'][^"']*(?:alert|error|warning|uk-alert)[^"']*["'][^>]*>([\s\S]*?)<\/div>/i) ||
-        dashboardHtml.match(/<dd[^>]*class=["'][^"']*error[^"']*["'][^>]*>([\s\S]*?)<\/dd>/i);
-      const alertText = alertMatch ? cleanHtmlText(alertMatch[1]) : '';
-      return res.status(401).json({
-        ok: false,
-        error: alertText
-          ? `NIE Portal Message: ${alertText}`
-          : 'Could not read attendance dashboard from parents.nie.ac.in. Double-check USN, DOB, and 4-digit mobile suffix.',
-      });
-    }
-
-    // 4. Fetch EXACT attended & conducted counts from each subject's attendencelist page
-    const debug = [];
-    try {
-      const detailLinks = parseDetailLinksFromDashboard(dashboardHtml);
-      await Promise.all(
-        subjects.map(async (subj) => {
-          const targetUrl = detailLinks.get(subj.code);
-          if (!targetUrl) {
-            debug.push({ code: subj.code, reason: 'NO_LINK_IN_MAP' });
-            return;
-          }
-          try {
-            const detailRes = await followRedirects(
-              targetUrl,
-              { method: 'GET', headers: { 'User-Agent': UA } },
-              cookies
-            );
-            const exact = parseExactCountsFromDetailPage(detailRes.html);
-            if (exact) {
-              subj.attended = exact.attended;
-              subj.conducted = exact.conducted;
-              if (typeof exact.stillToGo === 'number') {
-                subj.stillToGo = exact.stillToGo;
-              }
-              debug.push({ code: subj.code, ok: true, exact });
-            } else {
-              const snippet = cleanHtmlText(detailRes.html).slice(0, 180);
-              debug.push({ code: subj.code, reason: 'PARSE_NULL', snippet });
-            }
-          } catch (e) {
-            debug.push({ code: subj.code, reason: 'FETCH_ERROR', err: e.message });
-          }
-        })
-      );
-    } catch (e) {
-      debug.push({ reason: 'OUTER_ERROR', err: e.message });
-    }
-
-    // 5. Auto-scan Contineo timetable
-    let timetable = null;
-    try {
-      const ttStep = await followRedirects(
-        `${BASE_URL}/index.php?option=com_studentdashboard&controller=studentdashboard&task=timetable`,
-        {
-          method: 'GET',
-          headers: { 'User-Agent': UA },
-        },
-        cookies
-      );
-      timetable = parseContineoTimetable(
-        ttStep.html,
-        subjects.map((s) => s.code)
-      );
-    } catch (_) {
-      timetable = null;
-    }
-
-    return res.status(200).json({
-      ok: true,
-      profile,
-      subjects,
-      timetable,
-      debug,
-    });
-  } catch (err) {
-    return res.status(500).json({
-      ok: false,
-      error: `Proxy error contacting parents.nie.ac.in: ${err.message}`,
-    });
-  }
-}
