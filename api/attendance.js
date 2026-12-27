@@ -150,6 +150,18 @@ function parseExactAttendanceFromDashboard(html) {
       subjectsByCode.get(code).percentage = pct;
     } else {
       subjectsByCode.set(code, {
+        code,
+        name: code,
+        percentage: pct,
+        attended: null,
+        conducted: null,
+      });
+    }
+  }
+
+  return Array.from(subjectsByCode.values()).filter((s) => typeof s.percentage === 'number');
+}
+
 function parseDetailLinksFromDashboard(html, knownCodes = []) {
   const links = new Map();
   const knownSet = new Set(knownCodes.map((c) => String(c).toUpperCase()));
@@ -469,6 +481,13 @@ export default async function handler(req, res) {
         dashboardHtml.match(/<dd[^>]*class=["'][^"']*error[^"']*["'][^>]*>([\s\S]*?)<\/dd>/i);
       const alertText = alertMatch ? cleanHtmlText(alertMatch[1]) : '';
       return res.status(401).json({
+        ok: false,
+        error: alertText
+          ? `NIE Portal Message: ${alertText}`
+          : 'Could not read attendance dashboard from parents.nie.ac.in. Double-check USN, DOB, and 4-digit mobile suffix.',
+      });
+    }
+
     // 4. Fetch EXACT attended & conducted counts sequentially (matches working browser session)
     const debug = [];
     try {
@@ -562,3 +581,5 @@ export default async function handler(req, res) {
     });
   }
 }
+
+
