@@ -208,16 +208,6 @@ function parseDetailLinksFromDashboard(html) {
 
   return { links, orderedUrls };
 }
-    }
-
-    const idMatch = rawHref.match(/courseId=(\d+)/i);
-    if (idMatch) {
-      links.set(`ID_${idMatch[1]}`, url);
-    }
-  }
-
-  return links;
-}
 
 function parseExactCountsFromDetailPage(detailHtml) {
   if (!detailHtml) return null;
