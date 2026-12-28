@@ -376,10 +376,18 @@ export default async function handler(req, res) {
     }
 
     if (!subjects.length) {
+      const pageText = cleanHtmlText(dashboardHtml);
+      const stage = /enteredid|idType/i.test(dashboardHtml)
+        ? 'stuck at mobile verification'
+        : /passwd|loginOtp/i.test(dashboardHtml)
+          ? 'still on login page'
+          : 'unknown page';
       return res.status(401).json({
         ok: false,
         error:
-          'Could not read attendance from parents.nie.ac.in. Check USN, date of birth and mobile digits.',
+          `Could not read attendance (${stage}; login page status ${initRes.status}; ` +
+          `token ${token ? 'found' : 'missing'}; text length ${pageText.length}). ` +
+          `Portal page says: ${pageText.slice(0, 250) || '(empty)'}`,
       });
     }
 
